@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NodeLab v0.3 - a 2D node-network idle game.
+"""NodeLab v0.4 - a 2D node-network idle game.
 Download files -> process them -> upload them for money. Research unlocks more. Phones come later."""
 import json
 import math
@@ -42,16 +42,33 @@ TYPES = {
 ORDER = ["download", "compress", "encrypt", "split", "merge", "filter", "buffer", "upload"]
 UNLOCK = {"compress": "compress", "encrypt": "encrypt", "split": "routing", "merge": "routing",
           "filter": "filtering", "buffer": "caching"}
-MODES = {"split": ["Round-robin", "Overflow"], "filter": ["Big files", "Small files", "High value"]}
-MODE_TAG = {"split": ["RR", "OVF"], "filter": ["BIG", "SMALL", "VALUE"]}
+MODES = {"split": ["Round-robin", "Overflow"],
+         "filter": ["Big files", "Small files", "High value", "Docs & images", "Audio & video", "Programs"]}
+MODE_TAG = {"split": ["RR", "OVF"], "filter": ["BIG", "SMALL", "VALUE", "DOC", "MEDIA", "PROG"]}
+KINDS = {
+    "text": dict(name="Document", size=1, value=3, color=(225, 225, 240)),
+    "image": dict(name="Image", size=2, value=7, color=(120, 200, 255)),
+    "audio": dict(name="Audio", size=3, value=12, color=(130, 230, 140)),
+    "program": dict(name="Program", size=4, value=20, color=(240, 160, 90)),
+    "video": dict(name="Video", size=5, value=30, color=(240, 100, 200)),
+}
+WEIGHTS = {"text": 45, "image": 30, "audio": 15, "program": 7, "video": 3}
+WEIGHTS_BETTER = {"text": 25, "image": 30, "audio": 25, "program": 12, "video": 8}
 
 
 def matches(mode, it):
+    k = it.get("kind")
     if mode == 0:
         return it["size"] >= 3
     if mode == 1:
         return it["size"] < 3
-    return it["value"] >= 12
+    if mode == 2:
+        return it["value"] >= 12
+    if mode == 3:
+        return k in ("text", "image")
+    if mode == 4:
+        return k in ("audio", "video")
+    return k == "program"
 
 
 def cycle_mode(n):
@@ -66,6 +83,8 @@ RESEARCH = {
     "routing": dict(name="Routing", cost=20, req=[], pos=(0, 3), desc="Unlocks Splitter, Merger"),
     "filtering": dict(name="Filtering", cost=35, req=["routing"], pos=(1, 3), desc="Unlocks Filter"),
     "caching": dict(name="Caching", cost=35, req=["buffers"], pos=(1, 2), desc="Unlocks Buffer"),
+    "sources": dict(name="Better Sources", cost=45, req=["filtering"], pos=(2, 3),
+                    desc="More audio, programs, video"),
     "phones": dict(name="Phone Factory", cost=150, req=["encrypt", "buffers"], pos=(2, 0.5),
                    desc="Coming in a later update", soon=True),
 }
@@ -105,6 +124,7 @@ class Sim:
         self.nodes, self.links = {}, []
         self.money, self.total, self.uploaded, self.nid = 100.0, 0.0, 0, 1
         self.rp, self.research = 0, set()
+        self.by_kind = {k: [0, 0.0] for k in KINDS}
         self.add("download", 120, 260)
         self.add("upload", 640, 260)
 
@@ -149,6 +169,11 @@ class Sim:
             self.research.add(k)
             return True
         return False
+
+    def new_file(self):
+        w = WEIGHTS_BETTER if "sources" in self.research else WEIGHTS
+        k = random.choices(list(w), weights=list(w.values()))[0]
+        return {"kind": k, "size": KINDS[k]["size"], "value": KINDS[k]["value"]}
 
     def add(self, t, x, y):
         n = Node(self.nid, t, x, y)
@@ -211,8 +236,7 @@ class Sim:
                 n.need = 2.0 / sp
                 n.timer = min(n.timer + dt, n.need)
                 if n.timer >= n.need:
-                    size = random.choice([1, 2, 2, 3, 4])
-                    if self.emit(n, {"size": size, "value": size * 3}):
+                    if self.emit(n, self.new_file()):
                         n.timer = 0.0
                 continue
             if n.busy is None and n.queue:
@@ -236,6 +260,9 @@ class Sim:
                         self.total += it["value"]
                         self.uploaded += 1
                         self.rp += max(1, round(it["value"] / 6))
+                        bk = self.by_kind.setdefault(it.get("kind", "text"), [0, 0.0])
+                        bk[0] += 1
+                        bk[1] += it["value"]
                         n.busy = None
                     elif self.emit(n, it):
                         n.busy = None
@@ -253,7 +280,7 @@ class Sim:
 
     def to_json(self):
         return {"money": self.money, "total": self.total, "uploaded": self.uploaded, "nid": self.nid,
-                "rp": self.rp, "research": sorted(self.research),
+                "rp": self.rp, "research": sorted(self.research), "by_kind": self.by_kind,
                 "nodes": [dict(id=n.id, type=n.type, x=n.x, y=n.y, level=n.level, mode=n.mode)
                           for n in self.nodes.values()],
                 "links": [[l["a"], l["b"]] for l in self.links]}
@@ -265,6 +292,8 @@ class Sim:
         s.money, s.total = d["money"], d["total"]
         s.uploaded, s.nid = d.get("uploaded", 0), d["nid"]
         s.rp, s.research = d.get("rp", 0), set(d.get("research", []))
+        for k, v in d.get("by_kind", {}).items():
+            s.by_kind[k] = [int(v[0]), float(v[1])]
         for nd in d["nodes"]:
             s.nodes[nd["id"]] = Node(nd["id"], nd["type"], nd["x"], nd["y"], nd["level"])
             s.nodes[nd["id"]].mode = nd.get("mode", 0)
@@ -303,20 +332,21 @@ def main():
     pygame.display.init()
     pygame.font.init()
     screen = pygame.display.set_mode((W, H))
-    pygame.display.set_caption("NodeLab v0.3")
+    pygame.display.set_caption("NodeLab v0.4")
     clock = pygame.time.Clock()
     font, big, small = pygame.font.Font(None, 26), pygame.font.Font(None, 40), pygame.font.Font(None, 20)
     mid = pygame.font.Font(None, 22)
     sim = load()
     cam = [0, 0]
     tool = sel = drag = linking = None
-    panning = show_res = False
+    panning = show_res = show_stats = False
     grab = (0, 0)
     autosave = 0.0
     btn = {t: pygame.Rect(10, 66 + i * 44, SIDE - 20, 40) for i, t in enumerate(ORDER)}
     up_btn = pygame.Rect(10, 430, SIDE - 20, 36)
     mode_btn = pygame.Rect(10, 472, SIDE - 20, 36)
-    res_btn = pygame.Rect(10, 520, SIDE - 20, 40)
+    res_btn = pygame.Rect(10, 514, SIDE - 20, 36)
+    stats_btn = pygame.Rect(10, 556, SIDE - 20, 30)
     panel = pygame.Rect(SIDE + 30, 30, W - SIDE - 60, H - 60)
     res_rects = {k: pygame.Rect(panel.x + 30 + r["pos"][0] * 270, panel.y + 90 + r["pos"][1] * 105, 220, 72)
                  for k, r in RESEARCH.items()}
@@ -351,17 +381,22 @@ def main():
                 running = False
             elif ev.type == pygame.KEYDOWN:
                 if ev.key == pygame.K_ESCAPE:
-                    if show_res:
-                        show_res = False
+                    if show_res or show_stats:
+                        show_res = show_stats = False
                     else:
                         tool = None
                 elif ev.key == pygame.K_r:
-                    show_res, tool = not show_res, None
+                    show_res, show_stats, tool = not show_res, False, None
+                elif ev.key == pygame.K_i:
+                    show_stats, show_res, tool = not show_stats, False, None
                 elif ev.key == pygame.K_u and sel in sim.nodes:
                     sim.upgrade(sim.nodes[sel])
                 elif ev.key == pygame.K_t and sel in sim.nodes:
                     cycle_mode(sim.nodes[sel])
             elif ev.type == pygame.MOUSEBUTTONDOWN:
+                if show_stats:
+                    show_stats = False
+                    continue
                 if show_res:
                     if ev.button == 1:
                         hit = False
@@ -384,6 +419,8 @@ def main():
                         cycle_mode(sim.nodes[sel])
                     if res_btn.collidepoint(mouse):
                         show_res, tool = True, None
+                    if stats_btn.collidepoint(mouse):
+                        show_stats, tool = True, None
                     continue
                 w = to_world(mouse)
                 if ev.button == 3:
@@ -460,7 +497,9 @@ def main():
                     txt, tc = str(idx + 1), (240, 190, 200)
                 screen.blit(small.render(txt, True, tc), off(bez(a, b, 0.2)))
             for e in l["items"]:
-                pygame.draw.circle(screen, (255, 240, 120), off(bez(a, b, e["p"])), 5)
+                kd = KINDS.get(e["it"].get("kind"), KINDS["text"])
+                pygame.draw.circle(screen, kd["color"], off(bez(a, b, e["p"])),
+                                   int(3 + min(e["it"]["size"], 5) * 0.8))
         if linking in sim.nodes:
             pygame.draw.line(screen, (200, 200, 255), off(sim.nodes[linking].out_port()), mouse, 2)
         for n in sim.nodes.values():
@@ -517,7 +556,9 @@ def main():
         ready = any(sim.research_state(k) == "ready" for k in RESEARCH)
         pygame.draw.rect(screen, (50, 70, 110), res_btn, border_radius=6)
         pygame.draw.rect(screen, (255, 200, 80) if ready else (90, 110, 150), res_btn, 2, border_radius=6)
-        screen.blit(font.render("Research (R)", True, (235, 235, 245)), (res_btn.x + 8, res_btn.y + 12))
+        screen.blit(font.render("Research (R)", True, (235, 235, 245)), (res_btn.x + 8, res_btn.y + 10))
+        pygame.draw.rect(screen, (50, 58, 82), stats_btn, border_radius=6)
+        screen.blit(mid.render("File stats (I)", True, (235, 235, 245)), (stats_btn.x + 8, stats_btn.y + 8))
         for i, line in enumerate(["Drag port->port to link", "Right-click: delete",
                                   "Drag empty / WASD: pan", "Esc: cancel placing",
                                   "T: change node mode"]):
@@ -551,6 +592,32 @@ def main():
                 label = {"owned": "Researched", "soon": "Coming soon",
                          "locked": "Needs earlier research"}.get(st, "%d RP" % RESEARCH[k]["cost"])
                 screen.blit(small.render(label, True, col), (rr.x + 10, rr.y + 50))
+        if show_stats:
+            ov = pygame.Surface((W - SIDE, H), pygame.SRCALPHA)
+            ov.fill((0, 0, 0, 150))
+            screen.blit(ov, (SIDE, 0))
+            pygame.draw.rect(screen, (30, 33, 45), panel, border_radius=10)
+            pygame.draw.rect(screen, (90, 100, 130), panel, 2, border_radius=10)
+            screen.blit(big.render("File stats", True, (235, 235, 245)), (panel.x + 20, panel.y + 14))
+            screen.blit(font.render("Bigger files upload slower but pay more  -  I / Esc / click to close",
+                                    True, (130, 200, 255)), (panel.x + 20, panel.y + 52))
+            for i, (k, kd) in enumerate(KINDS.items()):
+                y = panel.y + 110 + i * 62
+                cnt, earned = sim.by_kind.get(k, [0, 0])
+                pygame.draw.circle(screen, kd["color"], (panel.x + 40, y + 14), 10)
+                screen.blit(font.render(kd["name"], True, (235, 235, 245)), (panel.x + 64, y + 2))
+                screen.blit(small.render("size %g   base $%d" % (kd["size"], kd["value"]), True, (170, 175, 195)),
+                            (panel.x + 64, y + 26))
+                screen.blit(font.render("%d uploaded" % cnt, True, (235, 235, 245)), (panel.x + 300, y + 8))
+                screen.blit(font.render("%s earned" % money_fmt(earned), True, (120, 255, 150)),
+                            (panel.x + 520, y + 8))
+            mix = WEIGHTS_BETTER if "sources" in sim.research else WEIGHTS
+            tot = sum(mix.values())
+            screen.blit(small.render("Download mix: " + "  ".join("%s %d%%" % (KINDS[k]["name"], round(100 * v / tot))
+                                                                for k, v in mix.items()),
+                                     True, (160, 165, 185)), (panel.x + 20, panel.y + 440))
+            screen.blit(small.render("Tip: Compressors halve size, so big files upload twice as fast.",
+                                     True, (160, 165, 185)), (panel.x + 20, panel.y + 464))
         pygame.display.flip()
 
     save(sim)
