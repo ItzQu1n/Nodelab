@@ -58,11 +58,16 @@ jobs:
           python-version: "3.12"
       - run: pip install pygame pyinstaller
       - run: pyinstaller --windowed --name NodeLab nodelab.py
-      - run: ditto -c -k --keepParent dist/NodeLab.app NodeLab-mac.zip
+      - name: Make DMG
+        run: |
+          mkdir dmg
+          cp -R dist/NodeLab.app dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname NodeLab -srcfolder dmg -ov -format UDZO NodeLab-mac.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: NodeLab-mac
-          path: NodeLab-mac.zip
+          path: NodeLab-mac.dmg
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -77,4 +82,4 @@ jobs:
           files: |
             NodeLab-x86_64.AppImage
             NodeLab.exe
-            NodeLab-mac.zip
+            NodeLab-mac.dmg
