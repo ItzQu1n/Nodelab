@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""NodeLab v0.4 - a 2D node-network idle game.
+"""NodeLab v0.6 - a 2D node-network idle game.
 Download files -> process them -> upload them for money. Research unlocks more. Phones come later."""
 import json
 import math
 import os
 import random
 import sys
+import time
 
 import pygame
 
-W, H, SIDE = 1100, 700, 200
+START_W, START_H, SIDE = 1100, 700, 200
+MIN_W, MIN_H = 900, 660
+OFFLINE_CAP = 7200
+CRITICS = ["PocketTech", "Gadget Gazette", "ByteBeat", "The Screen Report"]
 NW, NH = 120, 64
 def _data_dir():
     if sys.platform == "win32":
@@ -38,10 +42,29 @@ TYPES = {
                    desc="Routes by file type"),
     "buffer": dict(name="Buffer", cost=200, color=(160, 160, 210), inp=True, out=True,
                    desc="Stores bursts of files"),
+    "chipfab": dict(name="Chip Fab", cost=1500, color=(240, 210, 80), inp=False, out=True,
+                    desc="Makes chips ($10 each)"),
+    "screenmaker": dict(name="Screen Maker", cost=1500, color=(120, 230, 230), inp=False, out=True,
+                        desc="Makes screens ($15 each)"),
+    "assembler": dict(name="Assembler", cost=2500, color=(200, 200, 255), inp=True, out=True,
+                      desc="Chip + screen = phone"),
+    "tester": dict(name="Tester", cost=1200, color=(140, 255, 170), inp=True, out=True,
+                   desc="Tests phones: +50% value"),
+    "shop": dict(name="Phone Shop", cost=800, color=(255, 120, 90), inp=True, out=False,
+                 desc="Sells phones for cash"),
 }
 ORDER = ["download", "compress", "encrypt", "split", "merge", "filter", "buffer", "upload"]
+ORDER_PHONE = ["chipfab", "screenmaker", "assembler", "tester", "shop"]
+SOURCES = ("download", "chipfab", "screenmaker")
+FILE_NODES = ("download", "compress", "encrypt")
+PART_NODES = ("chipfab", "screenmaker")
+PHONE_NODES = ("assembler", "tester")
+PART_DEF = {"chipfab": dict(kind="chip", cost=10, time=6.0, size=1),
+            "screenmaker": dict(kind="screen", cost=15, time=6.0, size=2)}
+PHONE_VALUE = 120
 UNLOCK = {"compress": "compress", "encrypt": "encrypt", "split": "routing", "merge": "routing",
-          "filter": "filtering", "buffer": "caching"}
+          "filter": "filtering", "buffer": "caching", "chipfab": "phones", "screenmaker": "phones",
+          "assembler": "phones", "tester": "phones", "shop": "phones"}
 MODES = {"split": ["Round-robin", "Overflow"],
          "filter": ["Big files", "Small files", "High value", "Docs & images", "Audio & video", "Programs"]}
 MODE_TAG = {"split": ["RR", "OVF"], "filter": ["BIG", "SMALL", "VALUE", "DOC", "MEDIA", "PROG"]}
@@ -52,8 +75,15 @@ KINDS = {
     "program": dict(name="Program", size=4, value=20, color=(240, 160, 90)),
     "video": dict(name="Video", size=5, value=30, color=(240, 100, 200)),
 }
+ITEM_COLORS = {"chip": (240, 210, 80), "screen": (120, 230, 230), "phone": (255, 255, 255)}
 WEIGHTS = {"text": 45, "image": 30, "audio": 15, "program": 7, "video": 3}
 WEIGHTS_BETTER = {"text": 25, "image": 30, "audio": 25, "program": 12, "video": 8}
+
+
+STAT_ROWS = [(k, dict(kd, detail="size %g   base $%d" % (kd["size"], kd["value"]))) for k, kd in KINDS.items()]
+STAT_ROWS.append(("phone", dict(name="Phone", color=(255, 255, 255), detail="base $120, tested $180, set by the market")))
+for _k, _kd in KINDS.items():
+    ITEM_COLORS[_k] = _kd["color"]
 
 
 def matches(mode, it):
@@ -86,7 +116,7 @@ RESEARCH = {
     "sources": dict(name="Better Sources", cost=45, req=["filtering"], pos=(2, 3),
                     desc="More audio, programs, video"),
     "phones": dict(name="Phone Factory", cost=150, req=["encrypt", "buffers"], pos=(2, 0.5),
-                   desc="Coming in a later update", soon=True),
+                   desc="Unlocks 5 phone nodes"),
 }
 
 
@@ -104,6 +134,7 @@ class Node:
         self.queue, self.busy, self.done = [], None, False
         self.timer, self.need, self.rr = 0.0, 1.0, 0
         self.mode, self.dropped = 0, 0
+        self.stock = {"chip": 0, "screen": 0}
 
     @property
     def speed(self):
@@ -124,7 +155,10 @@ class Sim:
         self.nodes, self.links = {}, []
         self.money, self.total, self.uploaded, self.nid = 100.0, 0.0, 0, 1
         self.rp, self.research = 0, set()
-        self.by_kind = {k: [0, 0.0] for k in KINDS}
+        self.by_kind = {k: [0, 0.0] for k in list(KINDS) + ["phone"]}
+        self.parts_spent = 0.0
+        self.demand, self.critic, self.phones_sold = 1.0, 50.0, 0
+        self.reviews, self.events = [], []
         self.add("download", 120, 260)
         self.add("upload", 640, 260)
 
@@ -170,6 +204,44 @@ class Sim:
             return True
         return False
 
+    def sell_phone(self, it):
+        quality = 80 if it.get("tested") else 50
+        self.critic += (quality - self.critic) * 0.08
+        price = it["value"] * (0.7 + self.critic / 100 * 0.6) * self.demand
+        self.demand = max(0.3, self.demand - 0.04)
+        self.phones_sold += 1
+        if self.phones_sold % 10 == 0:
+            self.review()
+        return price
+
+    def review(self):
+        score = max(1, min(10, round(self.critic / 10)))
+        name = CRITICS[(self.phones_sold // 10 - 1) % len(CRITICS)]
+        if score >= 9:
+            blurb = "A must-buy"
+        elif score >= 7:
+            blurb = "Great and well tested"
+        elif score >= 5:
+            blurb = "Decent but rough"
+        else:
+            blurb = "Untested and it shows"
+        self.reviews = (self.reviews + [[name, score, blurb]])[-6:]
+        self.demand = min(1.5, self.demand + (score - 5) * 0.03)
+        self.events.append("%s gives your phone %d/10" % (name, score))
+
+    def can_accept(self, n, it):
+        k = it.get("kind")
+        cap = 20 if n.type == "buffer" else self.qcap
+        if n.type == "assembler":
+            return k in n.stock and n.stock[k] < 4
+        if n.type == "tester":
+            return k == "phone" and not it.get("tested") and len(n.queue) < cap
+        if n.type == "shop":
+            return k == "phone" and len(n.queue) < cap
+        if n.type in ("compress", "encrypt", "upload"):
+            return k in KINDS and len(n.queue) < cap
+        return len(n.queue) < cap
+
     def new_file(self):
         w = WEIGHTS_BETTER if "sources" in self.research else WEIGHTS
         k = random.choices(list(w), weights=list(w.values()))[0]
@@ -195,6 +267,14 @@ class Sim:
         if na.type == "merge" and any(l["a"] == a for l in self.links):
             return False
         if na.type == "filter" and len(self.outs(na)) >= 2:
+            return False
+        if nb.type in ("compress", "encrypt", "upload") and na.type in PART_NODES + PHONE_NODES:
+            return False
+        if nb.type == "assembler" and na.type in FILE_NODES + PHONE_NODES:
+            return False
+        if nb.type in ("tester", "shop") and na.type in FILE_NODES + PART_NODES:
+            return False
+        if nb.type == "tester" and na.type == "tester":
             return False
         self.links.append({"a": a, "b": b, "items": []})
         return True
@@ -230,20 +310,36 @@ class Sim:
         return False
 
     def update(self, dt):
+        self.demand += (1.0 - self.demand) * min(1.0, 0.05 * dt)
         for n in self.nodes.values():
             sp = n.speed
-            if n.type == "download":
-                n.need = 2.0 / sp
+            if n.type in SOURCES:
+                if n.type == "download":
+                    n.need = 2.0 / sp
+                else:
+                    n.need = PART_DEF[n.type]["time"] / sp
                 n.timer = min(n.timer + dt, n.need)
                 if n.timer >= n.need:
-                    if self.emit(n, self.new_file()):
+                    if n.type == "download":
+                        item, price = self.new_file(), 0
+                    else:
+                        pd = PART_DEF[n.type]
+                        item, price = {"kind": pd["kind"], "size": pd["size"], "value": 0}, pd["cost"]
+                    if self.money >= price and self.emit(n, item):
+                        self.money -= price
+                        self.parts_spent += price
                         n.timer = 0.0
                 continue
+            if n.type == "assembler" and n.busy is None and n.stock["chip"] and n.stock["screen"]:
+                n.stock["chip"] -= 1
+                n.stock["screen"] -= 1
+                n.busy = {"kind": "phone", "size": 3, "value": PHONE_VALUE}
+                n.timer, n.done, n.need = 0.0, False, 6.0 / sp
             if n.busy is None and n.queue:
                 n.busy, n.timer, n.done = n.queue.pop(0), 0.0, False
                 it = n.busy
                 n.need = {"compress": 1.5, "encrypt": 2.0, "split": 0.2, "merge": 0.2, "filter": 0.3,
-                          "buffer": 0.3}.get(n.type, it["size"] / 1.5) / sp
+                          "buffer": 0.3, "tester": 3.0, "shop": 1.0}.get(n.type, it["size"] / 1.5) / sp
             if n.busy is not None:
                 it = n.busy
                 if not n.done:
@@ -254,15 +350,20 @@ class Sim:
                             it["size"] = max(0.5, it["size"] * 0.5)
                         elif n.type == "encrypt":
                             it["value"] *= 2
+                        elif n.type == "tester":
+                            it["value"] *= 1.5
+                            it["tested"] = True
                 if n.done:
-                    if n.type == "upload":
-                        self.money += it["value"]
-                        self.total += it["value"]
-                        self.uploaded += 1
-                        self.rp += max(1, round(it["value"] / 6))
+                    if n.type in ("upload", "shop"):
+                        pay = self.sell_phone(it) if n.type == "shop" else it["value"]
+                        self.money += pay
+                        self.total += pay
+                        if n.type == "upload":
+                            self.uploaded += 1
+                        self.rp += 5 if n.type == "shop" else max(1, round(it["value"] / 6))
                         bk = self.by_kind.setdefault(it.get("kind", "text"), [0, 0.0])
                         bk[0] += 1
-                        bk[1] += it["value"]
+                        bk[1] += pay
                         n.busy = None
                     elif self.emit(n, it):
                         n.busy = None
@@ -272,15 +373,20 @@ class Sim:
                 e["p"] = min(1.0, e["p"] + dt * self.wire_speed)
             keep = []
             for e in l["items"]:
-                if e["p"] >= 1.0 and len(tgt.queue) < (20 if tgt.type == "buffer" else self.qcap):
-                    tgt.queue.append(e["it"])
+                if e["p"] >= 1.0 and self.can_accept(tgt, e["it"]):
+                    if tgt.type == "assembler":
+                        tgt.stock[e["it"]["kind"]] += 1
+                    else:
+                        tgt.queue.append(e["it"])
                 else:
                     keep.append(e)
             l["items"] = keep
 
     def to_json(self):
         return {"money": self.money, "total": self.total, "uploaded": self.uploaded, "nid": self.nid,
-                "rp": self.rp, "research": sorted(self.research), "by_kind": self.by_kind,
+                "rp": self.rp, "research": sorted(self.research), "by_kind": self.by_kind, "parts_spent": self.parts_spent,
+                "demand": self.demand, "critic": self.critic, "phones_sold": self.phones_sold,
+                "reviews": self.reviews, "saved_at": time.time(),
                 "nodes": [dict(id=n.id, type=n.type, x=n.x, y=n.y, level=n.level, mode=n.mode)
                           for n in self.nodes.values()],
                 "links": [[l["a"], l["b"]] for l in self.links]}
@@ -294,6 +400,9 @@ class Sim:
         s.rp, s.research = d.get("rp", 0), set(d.get("research", []))
         for k, v in d.get("by_kind", {}).items():
             s.by_kind[k] = [int(v[0]), float(v[1])]
+        s.parts_spent = d.get("parts_spent", 0.0)
+        s.demand, s.critic = d.get("demand", 1.0), d.get("critic", 50.0)
+        s.phones_sold, s.reviews = d.get("phones_sold", 0), d.get("reviews", [])
         for nd in d["nodes"]:
             s.nodes[nd["id"]] = Node(nd["id"], nd["type"], nd["x"], nd["y"], nd["level"])
             s.nodes[nd["id"]].mode = nd.get("mode", 0)
@@ -303,6 +412,19 @@ class Sim:
         for a, b in d["links"]:
             if a in s.nodes and b in s.nodes:
                 s.connect(a, b)
+        sa = d.get("saved_at")
+        if sa:
+            away = min(max(0.0, time.time() - sa), OFFLINE_CAP)
+            if away > 60:
+                before = s.money
+                for _ in range(int(away / 0.25)):
+                    s.update(0.25)
+                s.events = []
+                gain = s.money - before
+                if gain > 0:
+                    mins = int(away // 60)
+                    span = "%dh %dm" % (mins // 60, mins % 60) if mins >= 60 else "%dm" % mins
+                    s.events.append("Welcome back! +%s while you were away (%s)" % (money_fmt(gain), span))
         return s
 
 
@@ -331,22 +453,28 @@ def load():
 def main():
     pygame.display.init()
     pygame.font.init()
-    screen = pygame.display.set_mode((W, H))
-    pygame.display.set_caption("NodeLab v0.4")
+    W, H = START_W, START_H
+    screen = pygame.display.set_mode((W, H), pygame.RESIZABLE)
+    pygame.display.set_caption("NodeLab v0.6")
     clock = pygame.time.Clock()
     font, big, small = pygame.font.Font(None, 26), pygame.font.Font(None, 40), pygame.font.Font(None, 20)
     mid = pygame.font.Font(None, 22)
     sim = load()
     cam = [0, 0]
     tool = sel = drag = linking = None
-    panning = show_res = show_stats = False
+    panning = show_res = show_stats = show_menu = confirm = fs = False
     grab = (0, 0)
+    toasts = []
     autosave = 0.0
-    btn = {t: pygame.Rect(10, 66 + i * 44, SIDE - 20, 40) for i, t in enumerate(ORDER)}
-    up_btn = pygame.Rect(10, 430, SIDE - 20, 36)
-    mode_btn = pygame.Rect(10, 472, SIDE - 20, 36)
-    res_btn = pygame.Rect(10, 514, SIDE - 20, 36)
-    stats_btn = pygame.Rect(10, 556, SIDE - 20, 30)
+    tab = "data"
+    tab_rects = {"data": pygame.Rect(10, 62, 92, 26), "phone": pygame.Rect(108, 62, 82, 26)}
+    btn = {t: pygame.Rect(10, 94 + i * 40, SIDE - 20, 36)
+           for lst in (ORDER, ORDER_PHONE) for i, t in enumerate(lst)}
+    up_btn = pygame.Rect(10, 420, SIDE - 20, 34)
+    mode_btn = pygame.Rect(10, 458, SIDE - 20, 34)
+    res_btn = pygame.Rect(10, 496, SIDE - 20, 34)
+    stats_btn = pygame.Rect(10, 534, SIDE - 20, 30)
+    menu_btn = pygame.Rect(10, 568, SIDE - 20, 24)
     panel = pygame.Rect(SIDE + 30, 30, W - SIDE - 60, H - 60)
     res_rects = {k: pygame.Rect(panel.x + 30 + r["pos"][0] * 270, panel.y + 90 + r["pos"][1] * 105, 220, 72)
                  for k, r in RESEARCH.items()}
@@ -372,19 +500,41 @@ def main():
             if any(math.dist(bez(a, b, i / 24), w) < 8 for i in range(25)):
                 return l
 
+    def make_display(full):
+        if full:
+            return pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        return pygame.display.set_mode((START_W, START_H), pygame.RESIZABLE)
+
     running = True
     while running:
         dt = min(clock.tick(60) / 1000, 0.1)
         mouse = pygame.mouse.get_pos()
+        screen = pygame.display.get_surface()
+        W, H = screen.get_size()
+        panel = pygame.Rect(SIDE + 30, 30, W - SIDE - 60, H - 60)
+        res_rects = {k: pygame.Rect(panel.x + 30 + r["pos"][0] * 270, panel.y + 90 + r["pos"][1] * 105, 220, 72)
+                     for k, r in RESEARCH.items()}
+        m_panel = pygame.Rect(0, 0, 380, 290)
+        m_panel.center = (SIDE + (W - SIDE) // 2, H // 2)
+        m_resume = pygame.Rect(m_panel.x + 30, m_panel.y + 70, 320, 44)
+        m_full = pygame.Rect(m_panel.x + 30, m_panel.y + 124, 320, 44)
+        m_new = pygame.Rect(m_panel.x + 30, m_panel.y + 178, 320, 44)
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
                 running = False
             elif ev.type == pygame.KEYDOWN:
                 if ev.key == pygame.K_ESCAPE:
-                    if show_res or show_stats:
+                    if show_menu:
+                        show_menu = confirm = False
+                    elif show_res or show_stats:
                         show_res = show_stats = False
                     else:
                         tool = None
+                elif ev.key == pygame.K_m:
+                    show_menu, confirm = not show_menu, False
+                elif ev.key == pygame.K_F11:
+                    fs = not fs
+                    screen = make_display(fs)
                 elif ev.key == pygame.K_r:
                     show_res, show_stats, tool = not show_res, False, None
                 elif ev.key == pygame.K_i:
@@ -393,7 +543,30 @@ def main():
                     sim.upgrade(sim.nodes[sel])
                 elif ev.key == pygame.K_t and sel in sim.nodes:
                     cycle_mode(sim.nodes[sel])
+            elif ev.type == pygame.VIDEORESIZE:
+                if not fs and (ev.w < MIN_W or ev.h < MIN_H):
+                    screen = pygame.display.set_mode((max(ev.w, MIN_W), max(ev.h, MIN_H)), pygame.RESIZABLE)
             elif ev.type == pygame.MOUSEBUTTONDOWN:
+                if show_menu:
+                    if ev.button == 1:
+                        if m_resume.collidepoint(mouse):
+                            show_menu = confirm = False
+                        elif m_full.collidepoint(mouse):
+                            fs = not fs
+                            screen = make_display(fs)
+                        elif m_new.collidepoint(mouse):
+                            if confirm:
+                                sim = Sim()
+                                cam = [0, 0]
+                                sel = tool = None
+                                save(sim)
+                                show_menu = confirm = False
+                                toasts.append(["New game started", pygame.time.get_ticks() / 1000 + 4])
+                            else:
+                                confirm = True
+                        elif not m_panel.collidepoint(mouse):
+                            show_menu = confirm = False
+                    continue
                 if show_stats:
                     show_stats = False
                     continue
@@ -410,8 +583,11 @@ def main():
                 if mouse[0] < SIDE:
                     if ev.button != 1:
                         continue
-                    for t, r in btn.items():
-                        if r.collidepoint(mouse) and sim.unlocked(t):
+                    for tn, tr in tab_rects.items():
+                        if tr.collidepoint(mouse):
+                            tab = tn
+                    for t in (ORDER if tab == "data" else ORDER_PHONE):
+                        if btn[t].collidepoint(mouse) and sim.unlocked(t):
                             tool = t
                     if up_btn.collidepoint(mouse) and sel in sim.nodes:
                         sim.upgrade(sim.nodes[sel])
@@ -421,6 +597,8 @@ def main():
                         show_res, tool = True, None
                     if stats_btn.collidepoint(mouse):
                         show_stats, tool = True, None
+                    if menu_btn.collidepoint(mouse):
+                        show_menu, tool = True, None
                     continue
                 w = to_world(mouse)
                 if ev.button == 3:
@@ -468,6 +646,10 @@ def main():
         cam[1] += (keys[pygame.K_w] - keys[pygame.K_s]) * 400 * dt
 
         sim.update(dt)
+        now = pygame.time.get_ticks() / 1000
+        while sim.events:
+            toasts.append([sim.events.pop(0), now + 5.0])
+        toasts = [t for t in toasts if t[1] > now][-4:]
         autosave += dt
         if autosave > 15:
             autosave = 0
@@ -497,9 +679,8 @@ def main():
                     txt, tc = str(idx + 1), (240, 190, 200)
                 screen.blit(small.render(txt, True, tc), off(bez(a, b, 0.2)))
             for e in l["items"]:
-                kd = KINDS.get(e["it"].get("kind"), KINDS["text"])
-                pygame.draw.circle(screen, kd["color"], off(bez(a, b, e["p"])),
-                                   int(3 + min(e["it"]["size"], 5) * 0.8))
+                pygame.draw.circle(screen, ITEM_COLORS.get(e["it"].get("kind"), (255, 255, 255)),
+                                   off(bez(a, b, e["p"])), int(3 + min(e["it"]["size"], 5) * 0.8))
         if linking in sim.nodes:
             pygame.draw.line(screen, (200, 200, 255), off(sim.nodes[linking].out_port()), mouse, 2)
         for n in sim.nodes.values():
@@ -507,17 +688,26 @@ def main():
             r = n.rect().move(ox, oy)
             pygame.draw.rect(screen, (40, 44, 58), r, border_radius=8)
             pygame.draw.rect(screen, info["color"], r, 3 if n.id != sel else 5, border_radius=8)
-            screen.blit(font.render(info["name"], True, (235, 235, 245)), (r.x + 8, r.y + 6))
+            title = font.render(info["name"], True, (235, 235, 245))
+            if title.get_width() > NW - 14:
+                title = mid.render(info["name"], True, (235, 235, 245))
+            screen.blit(title, (r.x + 8, r.y + 6))
             screen.blit(small.render("Lv %d  x%.1f" % (n.level, n.speed), True, (170, 175, 195)),
                         (r.x + 8, r.y + 28))
-            if n.type != "download":
+            if n.type in PART_DEF:
+                screen.blit(small.render("$%d / part" % PART_DEF[n.type]["cost"], True, (170, 175, 195)),
+                            (r.x + 8, r.y + 44))
+            elif n.type == "assembler":
+                screen.blit(small.render("chip %d  screen %d" % (n.stock["chip"], n.stock["screen"]), True,
+                                         (170, 175, 195)), (r.x + 8, r.y + 44))
+            elif n.type != "download":
                 q = len(n.queue) + (n.busy is not None)
                 tag = MODE_TAG[n.type][n.mode] + "  " if n.type in MODE_TAG else ""
                 extra = " -%d" % n.dropped if n.dropped else ""
                 screen.blit(small.render("%sq%d%s" % (tag, q, extra), True, (170, 175, 195)),
                             (r.x + 8, r.y + 44))
             frac = n.timer / n.need if n.need else 0
-            if n.type == "download" or n.busy is not None:
+            if n.type in SOURCES or n.busy is not None:
                 pygame.draw.rect(screen, info["color"], (r.x + 6, r.bottom - 8, (NW - 12) * min(1, frac), 4))
             if info["inp"]:
                 pygame.draw.circle(screen, (200, 205, 225), off(n.in_port()), 8)
@@ -533,16 +723,21 @@ def main():
         screen.blit(big.render(money_fmt(sim.money), True, (120, 255, 150)), (12, 14))
         screen.blit(small.render("%d uploads" % sim.uploaded, True, (170, 175, 195)), (12, 48))
         screen.blit(small.render("%d RP" % sim.rp, True, (130, 200, 255)), (120, 48))
-        for t, r in btn.items():
+        for tn, tr in tab_rects.items():
+            pygame.draw.rect(screen, (70, 80, 110) if tn == tab else (45, 50, 68), tr, border_radius=6)
+            screen.blit(mid.render("Data" if tn == "data" else "Phones", True, (235, 235, 245)),
+                        (tr.x + 10, tr.y + 6))
+        for t in (ORDER if tab == "data" else ORDER_PHONE):
+            r = btn[t]
             info = TYPES[t]
             open_ = sim.unlocked(t)
             ok = open_ and sim.money >= sim.cost(t)
             pygame.draw.rect(screen, (55, 60, 80) if t != tool else (80, 90, 120), r, border_radius=6)
             pygame.draw.rect(screen, info["color"] if ok else (90, 90, 100), r, 2, border_radius=6)
             title = "%s  $%d" % (info["name"], sim.cost(t)) if open_ else "%s  (locked)" % info["name"]
-            screen.blit(mid.render(title, True, (235, 235, 245) if ok else (130, 130, 140)), (r.x + 8, r.y + 4))
+            screen.blit(mid.render(title, True, (235, 235, 245) if ok else (130, 130, 140)), (r.x + 8, r.y + 3))
             screen.blit(small.render(info["desc"] if open_ else "Research to unlock", True, (160, 165, 185)),
-                        (r.x + 8, r.y + 22))
+                        (r.x + 8, r.y + 20))
         if sel in sim.nodes:
             n = sim.nodes[sel]
             ok = sim.money >= sim.upgrade_cost(n)
@@ -559,10 +754,31 @@ def main():
         screen.blit(font.render("Research (R)", True, (235, 235, 245)), (res_btn.x + 8, res_btn.y + 10))
         pygame.draw.rect(screen, (50, 58, 82), stats_btn, border_radius=6)
         screen.blit(mid.render("File stats (I)", True, (235, 235, 245)), (stats_btn.x + 8, stats_btn.y + 8))
+        pygame.draw.rect(screen, (50, 58, 82), menu_btn, border_radius=6)
+        screen.blit(small.render("Menu (M)", True, (235, 235, 245)), (menu_btn.x + 8, menu_btn.y + 5))
+        if tab == "phone":
+            bx = pygame.Rect(10, 302, SIDE - 20, 108)
+            pygame.draw.rect(screen, (36, 40, 54), bx, border_radius=6)
+            screen.blit(mid.render("Phone market", True, (235, 235, 245)), (bx.x + 8, bx.y + 6))
+            screen.blit(small.render("Demand %d%%" % round(sim.demand * 100), True, (170, 175, 195)),
+                        (bx.x + 8, bx.y + 26))
+            pygame.draw.rect(screen, (50, 54, 70), (bx.x + 8, bx.y + 42, bx.w - 16, 8), border_radius=4)
+            dcol = (120, 230, 140) if sim.demand >= 0.85 else ((240, 190, 90) if sim.demand >= 0.55 else (240, 110, 110))
+            pygame.draw.rect(screen, dcol, (bx.x + 8, bx.y + 42, (bx.w - 16) * min(1.0, sim.demand / 1.5), 8),
+                             border_radius=4)
+            screen.blit(small.render("Critics %d/100" % round(sim.critic), True, (170, 175, 195)),
+                        (bx.x + 8, bx.y + 56))
+            pygame.draw.rect(screen, (50, 54, 70), (bx.x + 8, bx.y + 72, bx.w - 16, 8), border_radius=4)
+            pygame.draw.rect(screen, (130, 200, 255), (bx.x + 8, bx.y + 72, (bx.w - 16) * sim.critic / 100, 8),
+                             border_radius=4)
+            last = sim.reviews[-1] if sim.reviews else None
+            screen.blit(small.render("%s %d/10" % (last[0], last[1]) if last else "No reviews yet", True,
+                                     (150, 155, 175)), (bx.x + 8, bx.y + 88))
         for i, line in enumerate(["Drag port->port to link", "Right-click: delete",
                                   "Drag empty / WASD: pan", "Esc: cancel placing",
                                   "T: change node mode"]):
-            screen.blit(small.render(line, True, (130, 135, 155)), (12, H - 103 + i * 18))
+            if max(H - 103, 600) + i * 18 + 14 <= H:
+                screen.blit(small.render(line, True, (130, 135, 155)), (12, max(H - 103, 600) + i * 18))
 
         if show_res:
             ov = pygame.Surface((W - SIDE, H), pygame.SRCALPHA)
@@ -601,23 +817,52 @@ def main():
             screen.blit(big.render("File stats", True, (235, 235, 245)), (panel.x + 20, panel.y + 14))
             screen.blit(font.render("Bigger files upload slower but pay more  -  I / Esc / click to close",
                                     True, (130, 200, 255)), (panel.x + 20, panel.y + 52))
-            for i, (k, kd) in enumerate(KINDS.items()):
-                y = panel.y + 110 + i * 62
+            for i, (k, kd) in enumerate(STAT_ROWS):
+                y = panel.y + 104 + i * 52
                 cnt, earned = sim.by_kind.get(k, [0, 0])
                 pygame.draw.circle(screen, kd["color"], (panel.x + 40, y + 14), 10)
                 screen.blit(font.render(kd["name"], True, (235, 235, 245)), (panel.x + 64, y + 2))
-                screen.blit(small.render("size %g   base $%d" % (kd["size"], kd["value"]), True, (170, 175, 195)),
-                            (panel.x + 64, y + 26))
-                screen.blit(font.render("%d uploaded" % cnt, True, (235, 235, 245)), (panel.x + 300, y + 8))
+                screen.blit(small.render(kd["detail"], True, (170, 175, 195)), (panel.x + 64, y + 26))
+                screen.blit(font.render("%d %s" % (cnt, "sold" if k == "phone" else "uploaded"), True, (235, 235, 245)), (panel.x + 300, y + 8))
                 screen.blit(font.render("%s earned" % money_fmt(earned), True, (120, 255, 150)),
                             (panel.x + 520, y + 8))
             mix = WEIGHTS_BETTER if "sources" in sim.research else WEIGHTS
             tot = sum(mix.values())
             screen.blit(small.render("Download mix: " + "  ".join("%s %d%%" % (KINDS[k]["name"], round(100 * v / tot))
                                                                 for k, v in mix.items()),
-                                     True, (160, 165, 185)), (panel.x + 20, panel.y + 440))
+                                     True, (160, 165, 185)), (panel.x + 20, panel.y + 436))
             screen.blit(small.render("Tip: Compressors halve size, so big files upload twice as fast.",
-                                     True, (160, 165, 185)), (panel.x + 20, panel.y + 464))
+                                     True, (160, 165, 185)), (panel.x + 20, panel.y + 456))
+            screen.blit(small.render("Parts spent so far: %s" % money_fmt(sim.parts_spent), True, (240, 190, 140)),
+                        (panel.x + 20, panel.y + 478))
+            screen.blit(small.render("Phone market: demand %d%%, critics %d/100, %d phones sold" %
+                                     (round(sim.demand * 100), round(sim.critic), sim.phones_sold),
+                                     True, (200, 200, 230)), (panel.x + 20, panel.y + 500))
+            for j, (cn, cs, cb) in enumerate(reversed(sim.reviews[-2:])):
+                screen.blit(small.render("%s %d/10 - %s" % (cn, cs, cb), True, (170, 175, 195)),
+                            (panel.x + 20, panel.y + 522 + j * 20))
+        if show_menu:
+            ov = pygame.Surface((W, H), pygame.SRCALPHA)
+            ov.fill((0, 0, 0, 160))
+            screen.blit(ov, (0, 0))
+            pygame.draw.rect(screen, (30, 33, 45), m_panel, border_radius=10)
+            pygame.draw.rect(screen, (90, 100, 130), m_panel, 2, border_radius=10)
+            screen.blit(big.render("Menu", True, (235, 235, 245)), (m_panel.x + 30, m_panel.y + 18))
+            for rr, label, col in ((m_resume, "Resume", (70, 110, 80)),
+                                   (m_full, "Fullscreen on/off (F11)", (60, 70, 105)),
+                                   (m_new, "Click again to wipe your save" if confirm else "Start a new game",
+                                    (150, 60, 60) if confirm else (80, 60, 60))):
+                pygame.draw.rect(screen, col, rr, border_radius=8)
+                screen.blit(font.render(label, True, (240, 240, 245)), (rr.x + 14, rr.y + 12))
+            screen.blit(small.render("NodeLab v0.6  -  resize or maximize the window",
+                                     True, (150, 155, 175)), (m_panel.x + 30, m_panel.y + 248))
+        for i, (txt, _) in enumerate(toasts):
+            tsurf = mid.render(txt, True, (235, 235, 245))
+            tr = pygame.Rect(0, 0, tsurf.get_width() + 24, 30)
+            tr.midtop = (SIDE + (W - SIDE) // 2, 14 + i * 36)
+            pygame.draw.rect(screen, (40, 52, 80), tr, border_radius=8)
+            pygame.draw.rect(screen, (110, 140, 200), tr, 2, border_radius=8)
+            screen.blit(tsurf, (tr.x + 12, tr.y + 8))
         pygame.display.flip()
 
     save(sim)
