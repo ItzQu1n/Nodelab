@@ -1,67 +1,3 @@
-name: Build NodeLab
-
-on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  workflow_dispatch:
-
-permissions:
-  contents: write
-
-jobs:
-  linux:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install pygame pyinstaller
-      - run: pyinstaller --onefile --name nodelab nodelab.py
-      - name: Package AppImage
-        run: |
-          mkdir -p AppDir/usr/bin
-          cp dist/nodelab AppDir/usr/bin/
-          cp nodelab.png AppDir/
-          printf '[Desktop Entry]\nType=Application\nName=NodeLab\nComment=Node-network idle game\nExec=nodelab\nIcon=nodelab\nCategories=Game;\n' > AppDir/nodelab.desktop
-          printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/nodelab" "$@"\n' > AppDir/AppRun
-          chmod +x AppDir/AppRun
-          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x appimagetool
-          ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir NodeLab-x86_64.AppImage
-      - uses: actions/upload-artifact@v4
-        with:
-          name: NodeLab-linux
-          path: NodeLab-x86_64.AppImage
-
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install pygame pyinstaller pillow
-      - run: pyinstaller --onefile --windowed --icon nodelab.png --name NodeLab nodelab.py
-      - name: Install Inno Setup
-        run: choco install innosetup -y --no-progress
-      - name: Build installer
-        shell: bash
-        run: |
-          VER=$(grep -m1 -o 'NodeLab v[0-9.]*' nodelab.py | sed 's/NodeLab v//')
-          echo "Building installer for version $VER"
-          cat > installer.iss <<'EOF'
-          [Setup]
-          AppName=NodeLab
-          AppVersion={#AppVersion}
-          AppPublisher=NodeLab
-          DefaultDirName={autopf}\NodeLab
-          DefaultGroupName=NodeLab
-          OutputDir=output
-          OutputBaseFilename=NodeLab-Setup
-          Compression=lzma2
-          SolidCompression=yes
           ArchitecturesInstallIn64BitMode=x64compatible
           PrivilegesRequired=lowest
           PrivilegesRequiredOverridesAllowed=dialog
@@ -81,7 +17,7 @@ jobs:
           [Run]
           Filename: "{app}\NodeLab.exe"; Description: "Launch NodeLab"; Flags: nowait postinstall skipifsilent
           EOF
-          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DAppVersion=$VER" installer.iss
+          MSYS_NO_PATHCONV=1 "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DAppVersion=$VER" installer.iss
           mkdir winout
           cp dist/NodeLab.exe winout/
           cp output/NodeLab-Setup.exe winout/
