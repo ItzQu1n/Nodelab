@@ -42,12 +42,53 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pygame pyinstaller
-      - run: pyinstaller --onefile --windowed --name NodeLab nodelab.py
+      - run: pip install pygame pyinstaller pillow
+      - run: pyinstaller --onefile --windowed --icon nodelab.png --name NodeLab nodelab.py
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Build installer
+        shell: bash
+        run: |
+          VER=$(grep -m1 -o 'NodeLab v[0-9.]*' nodelab.py | sed 's/NodeLab v//')
+          echo "Building installer for version $VER"
+          cat > installer.iss <<'EOF'
+          [Setup]
+          AppName=NodeLab
+          AppVersion={#AppVersion}
+          AppPublisher=NodeLab
+          DefaultDirName={autopf}\NodeLab
+          DefaultGroupName=NodeLab
+          OutputDir=output
+          OutputBaseFilename=NodeLab-Setup
+          Compression=lzma2
+          SolidCompression=yes
+          ArchitecturesInstallIn64BitMode=x64compatible
+          PrivilegesRequired=lowest
+          PrivilegesRequiredOverridesAllowed=dialog
+          UninstallDisplayIcon={app}\NodeLab.exe
+          WizardStyle=modern
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"
+
+          [Files]
+          Source: "dist\NodeLab.exe"; DestDir: "{app}"; Flags: ignoreversion
+
+          [Icons]
+          Name: "{group}\NodeLab"; Filename: "{app}\NodeLab.exe"
+          Name: "{autodesktop}\NodeLab"; Filename: "{app}\NodeLab.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\NodeLab.exe"; Description: "Launch NodeLab"; Flags: nowait postinstall skipifsilent
+          EOF
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DAppVersion=$VER" installer.iss
+          mkdir winout
+          cp dist/NodeLab.exe winout/
+          cp output/NodeLab-Setup.exe winout/
       - uses: actions/upload-artifact@v4
         with:
           name: NodeLab-windows
-          path: dist/NodeLab.exe
+          path: winout
 
   macos:
     runs-on: macos-latest
@@ -82,4 +123,5 @@ jobs:
           files: |
             NodeLab-x86_64.AppImage
             NodeLab.exe
+            NodeLab-Setup.exe
             NodeLab-mac.dmg
