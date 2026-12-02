@@ -888,6 +888,8 @@ def main():
     panning = fs = confirm = rb_confirm = lab_drag = lab_explode = listening = dev = False
     grab = (0, 0)
     toasts = []
+    msel, base_sel, marquee, clip, ctx = set(), set(), None, None, None
+    lctrl_down = lctrl_clean = False
     lab_slot, lab_yaw, lab_pitch = 0, 0.6, 0.2
     res_scroll = 0
     lbuf, ltime = "", 0.0
@@ -955,15 +957,143 @@ def main():
             lab_slot = sim.nodes[sel].mode if sel in sim.nodes and sim.nodes[sel].type == "assembler" else 0
 
     def do_rebirth():
-        nonlocal sim, cam, sel, tool, overlay, rb_confirm
+        nonlocal sim, cam, sel, tool, overlay, rb_confirm, msel, ctx, clip
         new = sim.rebirth()
         if new is not None:
             sim = new
             cam = [0, 0]
             sel = tool = None
+            msel, ctx, clip = set(), None, None
             overlay = None
             rb_confirm = False
             save(sim)
+
+    def targets():
+        ids = {i for i in msel if i in sim.nodes}
+        if not ids and sel in sim.nodes:
+            ids = {sel}
+        return ids
+
+    def do_copy(cut=False):
+        nonlocal clip, msel
+        ids = targets()
+        if not ids:
+            toast("Select nodes first (Alt or Shift + drag)")
+            return
+        nodes = [sim.nodes[i] for i in sorted(ids)]
+        bx, by = min(n.x for n in nodes), min(n.y for n in nodes)
+        index = {n.id: k for k, n in enumerate(nodes)}
+        links = [(index[l["a"]], index[l["b"]]) for l in sim.links if l["a"] in index and l["b"] in index]
+        clip = {"nodes": [{"type": n.type, "dx": n.x - bx, "dy": n.y - by, "mode": n.mode} for n in nodes],
+                "links": links, "cut": [n.id for n in nodes] if cut else None}
+        msel = set(ids)
+        if cut:
+            toast("Cut %d node%s: paste to move them (free)" % (len(nodes), "" if len(nodes) == 1 else "s"))
+        else:
+            total = sum(sim.cost(n.type) for n in nodes)
+            toast("Copied %d node%s: pasting costs %s" % (len(nodes), "" if len(nodes) == 1 else "s", money_fmt(total)))
+
+    def paste_cost():
+        if not clip or clip["cut"]:
+            return 0
+        return sum(sim.cost(it["type"]) for it in clip["nodes"])
+
+    def do_paste(wpos):
+        nonlocal clip, msel, sel
+        if not clip:
+            toast("Nothing to paste")
+            return
+        ax, ay = snap(wpos[0]), snap(wpos[1])
+        if clip["cut"]:
+            ids = [i for i in clip["cut"] if i in sim.nodes]
+            if not ids:
+                clip = None
+                toast("Nothing to paste")
+                return
+            mx, my = min(sim.nodes[i].x for i in ids), min(sim.nodes[i].y for i in ids)
+            for i in ids:
+                sim.nodes[i].x = ax + (sim.nodes[i].x - mx)
+                sim.nodes[i].y = ay + (sim.nodes[i].y - my)
+            msel, sel, clip = set(ids), (ids[0] if len(ids) == 1 else None), None
+            toast("Moved %d node%s" % (len(ids), "" if len(ids) == 1 else "s"))
+            return
+        items = clip["nodes"]
+        for it in items:
+            if not sim.unlocked(it["type"]):
+                toast("Research needed to paste: " + TYPES[it["type"]]["name"])
+                return
+        total = paste_cost()
+        if sim.money < total:
+            toast("Need %s to paste (you have %s)" % (money_fmt(total), money_fmt(sim.money)))
+            return
+        sim.money -= total
+        new_ids = []
+        for it in items:
+            nn = sim.add(it["type"], ax + it["dx"], ay + it["dy"])
+            nn.mode = it["mode"]
+            new_ids.append(nn.id)
+        for a, b in clip["links"]:
+            sim.connect(new_ids[a], new_ids[b])
+        msel, sel = set(new_ids), (new_ids[0] if len(new_ids) == 1 else None)
+        toast("Pasted %d node%s for %s" % (len(items), "" if len(items) == 1 else "s", money_fmt(total)))
+
+    def do_delete():
+        nonlocal msel, sel, clip
+        ids = list(targets())
+        if not ids:
+            return
+        refund = 0
+        for i in ids:
+            refund += TYPES[sim.nodes[i].type]["cost"] * 0.5
+            sim.delete_node(i)
+        msel, sel = set(), None
+        if clip and clip["cut"]:
+            clip["cut"] = [i for i in clip["cut"] if i in sim.nodes]
+            if not clip["cut"]:
+                clip = None
+        toast("Deleted %d node%s, refunded %s" % (len(ids), "" if len(ids) == 1 else "s", money_fmt(refund)))
+
+    def open_ctx(pos, wpos, link):
+        nonlocal ctx
+        has = bool(targets())
+        items = []
+        if link is not None:
+            items.append(("Delete wire", "delwire", True))
+        items += [("Cut", "cut", has), ("Copy", "copy", has)]
+        if clip and clip["cut"]:
+            items.append(("Paste (move, free)", "paste", True))
+        elif clip:
+            items.append(("Paste (%s)" % money_fmt(paste_cost()), "paste", True))
+        else:
+            items.append(("Paste", "paste", False))
+        items.append(("Delete", "delete", has))
+        if link is None:
+            items.append(("Select all", "all", bool(sim.nodes)))
+        ctx = {"pos": pos, "w": wpos, "items": items, "link": link}
+
+    def ctx_rects():
+        if ctx is None:
+            return []
+        h = 28 * len(ctx["items"]) + 8
+        x = min(ctx["pos"][0], W - 208)
+        y = min(ctx["pos"][1], H - h - 4)
+        return [(pygame.Rect(x + 4, y + 4 + i * 28, 192, 26), act, ok) for i, (_l, act, ok) in enumerate(ctx["items"])]
+
+    def ctx_do(act, c):
+        nonlocal msel
+        if act == "cut":
+            do_copy(cut=True)
+        elif act == "copy":
+            do_copy()
+        elif act == "paste":
+            do_paste(c["w"])
+        elif act == "delete":
+            do_delete()
+        elif act == "delwire":
+            if c["link"] in sim.links:
+                sim.links.remove(c["link"])
+        elif act == "all":
+            msel = set(sim.nodes)
 
     def dev_do(key):
         if key == "m1k":
@@ -1052,7 +1182,7 @@ def main():
                                     panel.y + 90 + int(r["pos"][1] * 105) - res_scroll, box_w, 72)
                      for k, r in RESEARCH.items()}
         # menu / settings / rebirth
-        m_panel = pygame.Rect(0, 0, 400, 440)
+        m_panel = pygame.Rect(0, 0, 400, 500)
         m_panel.center = (SIDE + (W - SIDE) // 2, H // 2)
         m_resume = pygame.Rect(m_panel.x + 30, m_panel.y + 64, 340, 40)
         m_full = pygame.Rect(m_panel.x + 30, m_panel.y + 112, 340, 40)
@@ -1090,8 +1220,10 @@ def main():
             elif ev.type == pygame.KEYDOWN:
                 tnow = now_s()
                 if ev.key == pygame.K_LCTRL:
-                    listening, lbuf, ltime = not listening, "", tnow
+                    lctrl_down, lctrl_clean = True, True
                     continue
+                if lctrl_down:
+                    lctrl_clean = False   # Left Ctrl was used as a modifier, so it is not a "listen" tap
                 if listening:
                     if ev.key == pygame.K_ESCAPE:
                         listening = False
@@ -1110,11 +1242,24 @@ def main():
                 elif overlay == "res" and ev.key in (pygame.K_UP, pygame.K_DOWN, pygame.K_PAGEUP, pygame.K_PAGEDOWN):
                     res_scroll += {pygame.K_UP: -70, pygame.K_DOWN: 70, pygame.K_PAGEUP: -350,
                                    pygame.K_PAGEDOWN: 350}[ev.key]
+                elif overlay is None and (ev.mod & pygame.KMOD_CTRL) and ev.key == pygame.K_c:
+                    do_copy()
+                elif overlay is None and (ev.mod & pygame.KMOD_CTRL) and ev.key == pygame.K_x:
+                    do_copy(cut=True)
+                elif overlay is None and (ev.mod & pygame.KMOD_CTRL) and ev.key == pygame.K_v:
+                    do_paste(to_world(mouse) if mouse[0] > SIDE else (W // 2 - SIDE - cam[0], H // 2 - cam[1]))
+                elif overlay is None and (ev.mod & pygame.KMOD_CTRL) and ev.key == pygame.K_a:
+                    msel = set(sim.nodes)
+                elif overlay is None and ev.key == pygame.K_DELETE:
+                    do_delete()
                 elif ev.key == pygame.K_ESCAPE:
-                    if overlay:
+                    if ctx is not None:
+                        ctx = None
+                    elif overlay:
                         overlay, confirm, rb_confirm = None, False, False
                     else:
                         tool = None
+                        msel = set()
                 elif ev.key == pygame.K_m:
                     open_overlay("menu")
                 elif ev.key == pygame.K_l:
@@ -1134,6 +1279,11 @@ def main():
                     sim.upgrade(sim.nodes[sel])
                 elif ev.key == pygame.K_t and sel in sim.nodes:
                     sim.cycle(sim.nodes[sel])
+            elif ev.type == pygame.KEYUP:
+                if ev.key == pygame.K_LCTRL:
+                    if lctrl_down and lctrl_clean:
+                        listening, lbuf, ltime = not listening, "", now_s()
+                    lctrl_down = False
             elif ev.type == pygame.MOUSEWHEEL:
                 if overlay == "res":
                     res_scroll -= ev.y * 60
@@ -1141,6 +1291,17 @@ def main():
                 if not fs and (ev.w < MIN_W or ev.h < MIN_H):
                     screen = pygame.display.set_mode((max(ev.w, MIN_W), max(ev.h, MIN_H)), pygame.RESIZABLE)
             elif ev.type == pygame.MOUSEBUTTONDOWN:
+                if ctx is not None:
+                    if ev.button == 1:
+                        hit = None
+                        for rr, act, ok in ctx_rects():
+                            if rr.collidepoint(mouse) and ok:
+                                hit = act
+                        c, ctx = ctx, None
+                        if hit:
+                            ctx_do(hit, c)
+                        continue
+                    ctx = None   # right-click elsewhere: close this menu and open a new one below
                 if overlay == "menu":
                     if ev.button == 1:
                         if m_resume.collidepoint(mouse):
@@ -1154,6 +1315,7 @@ def main():
                                 sim = Sim()
                                 cam = [0, 0]
                                 sel = tool = None
+                                msel, ctx, clip = set(), None, None
                                 save(sim)
                                 overlay, confirm = None, False
                                 toast("New game started")
@@ -1267,15 +1429,20 @@ def main():
                     continue
                 w = to_world(mouse)
                 if ev.button == 3:
-                    n = node_at(w)
-                    if n:
-                        sim.delete_node(n.id)
-                        sel = None if sel == n.id else sel
-                    elif link_at(w):
-                        sim.links.remove(link_at(w))
-                    else:
+                    if tool:
                         tool = None
+                    else:
+                        n = node_at(w)
+                        lk = None if n else link_at(w)
+                        if n and n.id not in msel:
+                            msel, sel = {n.id}, n.id
+                        open_ctx(mouse, w, lk)
                 elif ev.button == 1:
+                    mods = pygame.key.get_mods()
+                    if (mods & (pygame.KMOD_ALT | pygame.KMOD_SHIFT)) and not tool:
+                        marquee = (w, w)
+                        base_sel = set(msel) if (mods & pygame.KMOD_SHIFT) else set()
+                        continue
                     if tool:
                         c = sim.cost(tool)
                         if sim.money >= c:
@@ -1290,9 +1457,19 @@ def main():
                     elif n:
                         sel, drag = n.id, n.id
                         grab = (w[0] - n.x, w[1] - n.y)
+                        if n.id not in msel:
+                            msel = set()
                     else:
                         sel, panning = None, True
+                        msel = set()
             elif ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
+                if marquee is not None:
+                    x0, y0 = marquee[0]
+                    x1, y1 = to_world(mouse)
+                    rect = pygame.Rect(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+                    msel = base_sel | {n.id for n in sim.nodes.values() if n.rect().colliderect(rect)}
+                    sel = next(iter(msel)) if len(msel) == 1 else None
+                    marquee = None
                 if linking is not None:
                     dst = port_hit(to_world(mouse), "in") or node_at(to_world(mouse))
                     if dst and TYPES[dst.type]["inp"]:
@@ -1303,9 +1480,20 @@ def main():
                 if lab_drag:
                     lab_yaw += ev.rel[0] * 0.01
                     lab_pitch = max(-1.2, min(1.2, lab_pitch + ev.rel[1] * 0.01))
+                elif marquee is not None:
+                    marquee = (marquee[0], to_world(mouse))
                 elif drag in sim.nodes:
                     w = to_world(mouse)
-                    sim.nodes[drag].x, sim.nodes[drag].y = snap(w[0] - grab[0]), snap(w[1] - grab[1])
+                    n0 = sim.nodes[drag]
+                    nx, ny = snap(w[0] - grab[0]), snap(w[1] - grab[1])
+                    dx, dy = nx - n0.x, ny - n0.y
+                    if drag in msel and len(msel) > 1:
+                        for i in msel:
+                            if i in sim.nodes:
+                                sim.nodes[i].x += dx
+                                sim.nodes[i].y += dy
+                    else:
+                        n0.x, n0.y = nx, ny
                 elif panning:
                     cam[0] += ev.rel[0]
                     cam[1] += ev.rel[1]
@@ -1361,8 +1549,12 @@ def main():
         for n in sim.nodes.values():
             info = TYPES[n.type]
             r = n.rect().move(ox, oy)
-            pygame.draw.rect(screen, (40, 44, 58), r, border_radius=8)
-            pygame.draw.rect(screen, info["color"], r, 3 if n.id != sel else 5, border_radius=8)
+            cutting = clip is not None and clip["cut"] is not None and n.id in clip["cut"]
+            if n.id in msel:
+                pygame.draw.rect(screen, (150, 220, 255), r.inflate(10, 10), 2, border_radius=11)
+            pygame.draw.rect(screen, (30, 33, 44) if cutting else (40, 44, 58), r, border_radius=8)
+            pygame.draw.rect(screen, tuple(c // 2 for c in info["color"]) if cutting else info["color"], r,
+                             3 if n.id != sel else 5, border_radius=8)
             title = font.render(info["name"], True, (235, 235, 245))
             if title.get_width() > NW - 14:
                 title = mid.render(info["name"], True, (235, 235, 245))
@@ -1377,6 +1569,13 @@ def main():
                 pygame.draw.circle(screen, (200, 205, 225), off(n.in_port()), 8)
             if info["out"]:
                 pygame.draw.circle(screen, info["color"], off(n.out_port()), 8)
+        if marquee is not None:
+            mr = pygame.Rect(min(marquee[0][0], marquee[1][0]) + ox, min(marquee[0][1], marquee[1][1]) + oy,
+                             abs(marquee[1][0] - marquee[0][0]), abs(marquee[1][1] - marquee[0][1]))
+            msurf = pygame.Surface(mr.size, pygame.SRCALPHA)
+            msurf.fill((120, 190, 255, 45))
+            screen.blit(msurf, mr.topleft)
+            pygame.draw.rect(screen, (150, 220, 255), mr, 1)
         if tool:
             ghost = pygame.Rect(0, 0, NW, NH)
             ghost.center = mouse
@@ -1670,14 +1869,26 @@ def main():
                 pygame.draw.rect(screen, col, rr, border_radius=8)
                 screen.blit(font.render(label, True, (240, 240, 245)), (rr.x + 14, rr.y + 11))
             screen.blit(mid.render("Controls", True, (200, 205, 225)), (m_panel.x + 30, m_panel.y + 220))
-            for i, line in enumerate(["Drag port to port: link nodes", "Right-click: delete node or wire",
+            for i, line in enumerate(["Drag port to port: link nodes", "Right-click: menu (cut, copy, paste, delete)",
+                                      "Alt or Shift + drag: select several nodes", "Ctrl+C / X / V, Delete, Ctrl+A",
                                       "Drag empty space or WASD: pan", "U: upgrade   T: change node mode",
                                       "R: research   I: stats   B: rebirth", "L: Phone Lab   O: settings",
-                                      "M: menu   F11: fullscreen", "Esc: cancel placing or close"]):
+                                      "M: menu   F11: fullscreen", "Esc: cancel placing, close, deselect"]):
                 screen.blit(small.render(line, True, (160, 165, 185)), (m_panel.x + 30, m_panel.y + 246 + i * 19))
             screen.blit(small.render("NodeLab v0.8", True, (120, 125, 145)), (m_panel.x + 30, m_panel.bottom - 24))
 
-        if hover and overlay is None:
+        if ctx is not None:
+            rects = ctx_rects()
+            if rects:
+                outer = pygame.Rect(rects[0][0].x - 4, rects[0][0].y - 4, 200, 28 * len(rects) + 8)
+                pygame.draw.rect(screen, (26, 29, 40), outer, border_radius=8)
+                pygame.draw.rect(screen, (110, 120, 150), outer, 1, border_radius=8)
+                for (rr, act, ok), (label, _a, _o) in zip(rects, ctx["items"]):
+                    if ok and rr.collidepoint(mouse):
+                        pygame.draw.rect(screen, (60, 80, 120), rr, border_radius=5)
+                    screen.blit(small.render(label, True, (235, 235, 245) if ok else (110, 112, 125)),
+                                (rr.x + 10, rr.y + 6))
+        if hover and overlay is None and ctx is None:
             info = TYPES[hover]
             txt = info["desc"] if sim.unlocked(hover) else "Locked - research %s" % RESEARCH[UNLOCK[hover]]["name"]
             tsurf = small.render(txt, True, (235, 235, 245))
