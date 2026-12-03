@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NodeLab v0.8 - a 2D node-network idle game.
+"""NodeLab v0.8.1 - a 2D node-network idle game.
 Download files -> process them -> upload them for money. Research unlocks more. Phones come later."""
 import json
 import math
@@ -60,6 +60,8 @@ TYPES = {
                         desc="Makes cameras ($25)"),
     "speakermaker": dict(name="Speaker Maker", cost=1200, color=(255, 160, 130), inp=False, out=True,
                          desc="Makes speakers ($10)"),
+    "partstore": dict(name="Part Storage", cost=200, color=(240, 190, 110), inp=True, out=True,
+                      desc="Stores up to 30 phone parts"),
     "lab": dict(name="Research Lab", cost=150, color=(120, 200, 255), inp=True, out=False,
                 desc="Files in, RP out"),
     "archiver": dict(name="Archiver", cost=400, color=(255, 215, 120), inp=True, out=True,
@@ -73,12 +75,13 @@ TYPES = {
 }
 ORDER = ["download", "compress", "encrypt", "split", "merge", "filter", "buffer", "archiver", "shredder",
          "lab", "upload"]
-ORDER_PARTS = ["chipfab", "screenmaker", "batterymaker", "casemaker", "cameramaker", "speakermaker"]
+ORDER_PARTS = ["chipfab", "screenmaker", "batterymaker", "casemaker", "cameramaker", "speakermaker",
+               "partstore"]
 ORDER_PHONE = ["assembler", "tester", "shop", "phonelab", "marketing"]
 TAB_LISTS = {"data": ORDER, "parts": ORDER_PARTS, "phone": ORDER_PHONE}
 SOURCES = ("download", "chipfab", "screenmaker", "batterymaker", "casemaker", "cameramaker", "speakermaker")
 FILE_NODES = ("download", "compress", "encrypt", "archiver")
-PART_NODES = ("chipfab", "screenmaker", "batterymaker", "casemaker", "cameramaker", "speakermaker")
+PART_NODES = ("chipfab", "screenmaker", "batterymaker", "casemaker", "cameramaker", "speakermaker", "partstore")
 PHONE_NODES = ("assembler", "tester")
 PART_DEF = {"chipfab": dict(kind="chip", cost=10, time=6.0, size=1),
             "screenmaker": dict(kind="screen", cost=15, time=6.0, size=2),
@@ -149,7 +152,8 @@ UNLOCK = {"compress": "compress", "encrypt": "encrypt", "split": "routing", "mer
           "filter": "filtering", "buffer": "caching", "chipfab": "phones", "screenmaker": "phones",
           "assembler": "phones", "tester": "phones", "shop": "phones", "batterymaker": "parts1",
           "casemaker": "parts1", "cameramaker": "parts2", "speakermaker": "parts2",
-          "shredder": "routing", "archiver": "archiving", "phonelab": "phones", "marketing": "marketing"}
+          "shredder": "routing", "archiver": "archiving", "phonelab": "phones", "marketing": "marketing",
+          "partstore": "phones"}
 MODES = {"split": ["Round-robin", "Overflow"],
          "assembler": ["Design A", "Design B", "Design C"],
          "filter": ["Big files", "Small files", "High value", "Docs & images", "Audio & video", "Programs"]}
@@ -306,7 +310,7 @@ RESEARCH = {
     "sources": dict(name="Better Sources", cost=45, req=["filtering"], pos=(2, 3),
                     desc="More audio, programs, video"),
     "phones": dict(name="Phone Factory", cost=150, req=["encrypt", "buffers"], pos=(2, 0.5),
-                   desc="Phone nodes and Phone Lab"),
+                   desc="Phone nodes, Part Storage, Lab"),
 }
 
 
@@ -326,6 +330,7 @@ class Node:
         self.mode, self.dropped = 0, 0
         self.stock = {k: 0 for k in PART_KINDS}
         self.rr_in = -1
+        self.flip = False
 
     @property
     def speed(self):
@@ -335,10 +340,10 @@ class Node:
         return pygame.Rect(self.x, self.y, NW, NH)
 
     def in_port(self):
-        return (self.x, self.y + NH // 2)
+        return (self.x + NW if self.flip else self.x, self.y + NH // 2)
 
     def out_port(self):
-        return (self.x + NW, self.y + NH // 2)
+        return (self.x if self.flip else self.x + NW, self.y + NH // 2)
 
 
 class Sim:
@@ -413,7 +418,7 @@ class Sim:
         return int(TYPES[t]["cost"] * (0.85 if "discount" in self.research else 1))
 
     def upgrade_cost(self, n):
-        return int(self.cost(n.type) * 1.8 ** n.level)
+        return int(self.cost(n.type) * 1.8 ** n.level * 0.9)
 
     def upgrade(self, n):
         if n.level >= self.level_cap:
@@ -504,10 +509,12 @@ class Sim:
     def can_accept(self, n, it):
         k = it.get("kind")
         t = n.type
-        cap = {"buffer": 20, "archiver": 8}.get(t, self.qcap)
+        cap = {"buffer": 20, "archiver": 8, "partstore": 30}.get(t, self.qcap)
         if t == "assembler":
             needs = design_stats(self.designs[n.mode])["needs"]
             return k in needs and n.stock[k] < max(4, 2 * needs[k])
+        if t == "partstore":
+            return k in PART_KINDS and len(n.queue) < cap
         if t == "tester":
             return k == "phone" and not it.get("tested") and len(n.queue) < cap
         if t in ("shop", "phonelab"):
@@ -548,6 +555,8 @@ class Sim:
             return False
         if nb.type == "assembler" and na.type in FILE_NODES + PHONE_NODES:
             return False
+        if nb.type == "partstore" and na.type in FILE_NODES + PHONE_NODES:
+            return False
         if nb.type in ("tester", "shop", "phonelab") and na.type in FILE_NODES + PART_NODES:
             return False
         if nb.type == "tester" and na.type == "tester":
@@ -585,6 +594,27 @@ class Sim:
                 return True
         return False
 
+    def _store_emit(self, n):
+        """Part Storage: hand out the first stored part that a connected node can actually use right now,
+        so a mix of parts never gets stuck behind one kind the Assembler is already full of."""
+        outs = self.outs(n)
+        if not outs:
+            return False
+        for qi, it in enumerate(n.queue):
+            for k in range(len(outs)):
+                l = outs[(n.rr + k) % len(outs)]
+                if len(l["items"]) >= 6:
+                    continue
+                if sum(1 for e in l["items"] if e["it"].get("kind") == it.get("kind")) >= 2:
+                    continue
+                if not self.can_accept(self.nodes[l["b"]], it):
+                    continue
+                l["items"].append({"p": 0.0, "it": it})
+                del n.queue[qi]
+                n.rr = (n.rr + k + 1) % len(outs)
+                return True
+        return False
+
     # ----- simulation step -----
     def update(self, dt):
         self.demand += (1.0 - self.demand) * min(1.0, 0.05 * dt)
@@ -617,6 +647,11 @@ class Sim:
                         self.money -= price
                         self.parts_spent += price
                         n.timer = 0.0
+                continue
+            if n.type == "partstore":
+                n.timer = min(n.timer + dt, 1.0)
+                if n.queue and n.timer >= 0.3 / sp and self._store_emit(n):
+                    n.timer = 0.0
                 continue
             if n.type == "assembler" and n.busy is None:
                 d = self.designs[n.mode]
@@ -716,7 +751,7 @@ class Sim:
                 "rebirths": self.rebirths, "rb": self.rb, "rb_total": self.rb_total,
                 "rb_upgrades": self.rb_upgrades, "lifetime": self.lifetime, "designs": self.designs,
                 "trend": self.trend, "trend_t": self.trend_t,
-                "nodes": [dict(id=n.id, type=n.type, x=n.x, y=n.y, level=n.level, mode=n.mode)
+                "nodes": [dict(id=n.id, type=n.type, x=n.x, y=n.y, level=n.level, mode=n.mode, flip=n.flip)
                           for n in self.nodes.values()],
                 "links": [[l["a"], l["b"]] for l in self.links]}
 
@@ -743,6 +778,7 @@ class Sim:
                 continue
             s.nodes[nd["id"]] = Node(nd["id"], nd["type"], nd["x"], nd["y"], nd["level"])
             s.nodes[nd["id"]].mode = nd.get("mode", 0)
+            s.nodes[nd["id"]].flip = bool(nd.get("flip", False))
         for n in s.nodes.values():
             if n.type in UNLOCK:
                 s.research.add(UNLOCK[n.type])
@@ -765,25 +801,28 @@ class Sim:
         return s
 
 
-def bez(p0, p3, t):
+def bez(p0, p3, t, so=1, si=-1):
     dx = max(60, abs(p3[0] - p0[0]) * 0.5)
-    p1, p2 = (p0[0] + dx, p0[1]), (p3[0] - dx, p3[1])
+    p1, p2 = (p0[0] + so * dx, p0[1]), (p3[0] + si * dx, p3[1])
     u = 1 - t
     return (u**3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t**3 * p3[0],
             u**3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t**3 * p3[1])
 
 
-def wire_pts(a, b, style):
-    """Polyline for a wire. style 0 = curved, 1 = straight, 2 = angled (right-angle circuit style)."""
+def wire_pts(a, b, style, so=1, si=-1):
+    """Polyline for a wire. style 0 = curved, 1 = straight, 2 = angled (right-angle circuit style).
+    so = side the output port leaves toward (+1 right, -1 left when flipped),
+    si = side the input port faces (-1 left, +1 right when flipped)."""
     if style == 1:
         return [a, b]
     if style == 2:
-        if b[0] >= a[0] + 40:
+        if si == -so and (b[0] - a[0]) * so >= 40:
             mx = (a[0] + b[0]) / 2
             return [a, (mx, a[1]), (mx, b[1]), b]
+        sa, sb = (a[0] + so * 30, a[1]), (b[0] + si * 30, b[1])
         my = (a[1] + b[1]) / 2
-        return [a, (a[0] + 30, a[1]), (a[0] + 30, my), (b[0] - 30, my), (b[0] - 30, b[1]), b]
-    return [bez(a, b, i / 24) for i in range(25)]
+        return [a, sa, (sa[0], my), (sb[0], my), sb, b]
+    return [bez(a, b, i / 24, so, si) for i in range(25)]
 
 
 def path_at(pts, t):
@@ -827,13 +866,18 @@ def load(offline=True):
 
 
 SETTINGS_PATH = os.path.join(os.path.dirname(SAVE), "settings.json")
-DEFAULT_SETTINGS = {"wire": 0, "snap": False, "grid": True, "dots": True, "autosave": 1, "offline": True}
+BACKGROUNDS = [("Default", (22, 24, 32), (30, 33, 44)), ("Midnight", (10, 14, 34), (22, 28, 58)),
+               ("Forest", (16, 30, 24), (26, 46, 38)), ("Wine", (34, 18, 28), (50, 30, 42)),
+               ("Slate", (40, 44, 50), (54, 59, 66)), ("Black", (5, 5, 8), (18, 18, 24))]
+DEFAULT_SETTINGS = {"wire": 0, "snap": False, "grid": True, "dots": True, "autosave": 1, "offline": True,
+                    "bg": 0}
 SETTING_ROWS = [("wire", "Wire style", ["Curved", "Straight", "Angled"]),
                 ("snap", "Snap nodes to grid", ["Off", "On"]),
                 ("grid", "Show grid", ["Off", "On"]),
                 ("dots", "Show moving files", ["Off", "On"]),
                 ("autosave", "Autosave every", ["5 s", "15 s", "60 s"]),
-                ("offline", "Offline earnings", ["Off", "On"])]
+                ("offline", "Offline earnings", ["Off", "On"]),
+                ("bg", "Background", [b[0] for b in BACKGROUNDS])]
 AUTOSAVE_CHOICES = [5, 15, 60]
 
 
@@ -846,6 +890,7 @@ def load_settings():
         pass
     cfg["wire"] = int(cfg["wire"]) % 3
     cfg["autosave"] = int(cfg["autosave"]) % 3
+    cfg["bg"] = int(cfg["bg"]) % len(BACKGROUNDS)
     return cfg
 
 
@@ -876,13 +921,15 @@ def main():
     pygame.font.init()
     W, H = START_W, START_H
     screen = pygame.display.set_mode((W, H), pygame.RESIZABLE)
-    pygame.display.set_caption("NodeLab v0.8")
+    pygame.display.set_caption("NodeLab v0.8.1")
     clock = pygame.time.Clock()
     font, big, small = pygame.font.Font(None, 26), pygame.font.Font(None, 40), pygame.font.Font(None, 20)
     mid = pygame.font.Font(None, 22)
     cfg = load_settings()
     sim = load(cfg["offline"])
     cam = [0, 0]
+    zoom, zoom_t = 1.0, -10.0
+    stat_tab, stat_scroll = "files", 0
     tool = sel = drag = linking = None
     overlay = None   # None, "res", "stats", "menu", "lab", "settings", "rebirth"
     panning = fs = confirm = rb_confirm = lab_drag = lab_explode = listening = dev = False
@@ -903,11 +950,12 @@ def main():
     half = (SIDE - 26) // 2
     up_btn = pygame.Rect(10, 452, SIDE - 20, 30)
     mode_btn = pygame.Rect(10, 486, SIDE - 20, 30)
-    res_btn = pygame.Rect(10, 522, SIDE - 20, 32)
-    stats_btn = pygame.Rect(10, 560, half, 26)
-    rb_btn = pygame.Rect(16 + half, 560, half, 26)
-    menu_btn = pygame.Rect(10, 590, half, 26)
-    set_btn = pygame.Rect(16 + half, 590, half, 26)
+    flip_btn = pygame.Rect(10, 520, SIDE - 20, 28)
+    res_btn = pygame.Rect(10, 554, SIDE - 20, 32)
+    stats_btn = pygame.Rect(10, 592, half, 26)
+    rb_btn = pygame.Rect(16 + half, 592, half, 26)
+    menu_btn = pygame.Rect(10, 622, half, 26)
+    set_btn = pygame.Rect(16 + half, 622, half, 26)
     lab_btn = pygame.Rect(10, 386, SIDE - 20, 30)
 
     def now_s():
@@ -920,7 +968,23 @@ def main():
         return round(v / 20) * 20 if cfg["snap"] else v
 
     def to_world(p):
-        return (p[0] - SIDE - cam[0], p[1] - cam[1])
+        return ((p[0] - SIDE - cam[0]) / zoom, (p[1] - cam[1]) / zoom)
+
+    def set_zoom(z, anchor):
+        """Zoom around a screen point so the spot under the cursor stays put."""
+        nonlocal zoom, zoom_t
+        z = max(0.35, min(2.5, z))
+        if abs(z - zoom) < 1e-6:
+            return
+        w = to_world(anchor)
+        zoom = z
+        cam[0] = anchor[0] - SIDE - w[0] * zoom
+        cam[1] = anchor[1] - w[1] * zoom
+        zoom_t = pygame.time.get_ticks() / 1000
+
+    def wire_of(l):
+        a, b = sim.nodes[l["a"]], sim.nodes[l["b"]]
+        return wire_pts(a.out_port(), b.in_port(), cfg["wire"], -1 if a.flip else 1, 1 if b.flip else -1)
 
     def node_at(w):
         for n in reversed(list(sim.nodes.values())):
@@ -931,13 +995,12 @@ def main():
         for n in sim.nodes.values():
             ok = TYPES[n.type]["out" if which == "out" else "inp"]
             p = n.out_port() if which == "out" else n.in_port()
-            if ok and math.dist(p, w) <= 13:
+            if ok and math.dist(p, w) <= max(13, 13 / zoom):
                 return n
 
     def link_at(w):
         for l in sim.links:
-            pts = wire_pts(sim.nodes[l["a"]].out_port(), sim.nodes[l["b"]].in_port(), cfg["wire"])
-            if near_path(pts, w):
+            if near_path(wire_of(l), w, max(8, 8 / zoom)):
                 return l
 
     def make_display(full):
@@ -955,6 +1018,34 @@ def main():
         confirm = rb_confirm = False
         if overlay == "lab":
             lab_slot = sim.nodes[sel].mode if sel in sim.nodes and sim.nodes[sel].type == "assembler" else 0
+
+    def open_stats(which):
+        nonlocal stat_tab, stat_scroll
+        if overlay == "stats" and stat_tab == which:
+            open_overlay("stats")   # same tab again: close
+        else:
+            stat_tab, stat_scroll = which, 0
+            if overlay != "stats":
+                open_overlay("stats")
+
+    def do_flip():
+        ids = targets()
+        if not ids:
+            toast("Select a node first, then press F to flip it")
+            return
+        for i in ids:
+            sim.nodes[i].flip = not sim.nodes[i].flip
+
+    def upgrade_group(t):
+        group = sorted((n for n in sim.nodes.values() if n.type == t and n.level < sim.level_cap),
+                       key=lambda n: sim.upgrade_cost(n))
+        done = sum(1 for n in group if sim.upgrade(n))
+        if done:
+            toast("Upgraded %d %s node%s" % (done, TYPES[t]["name"], "" if done == 1 else "s"))
+        elif not group:
+            toast("All %s nodes are at max level" % TYPES[t]["name"])
+        else:
+            toast("Not enough money to upgrade")
 
     def do_rebirth():
         nonlocal sim, cam, sel, tool, overlay, rb_confirm, msel, ctx, clip
@@ -984,7 +1075,8 @@ def main():
         bx, by = min(n.x for n in nodes), min(n.y for n in nodes)
         index = {n.id: k for k, n in enumerate(nodes)}
         links = [(index[l["a"]], index[l["b"]]) for l in sim.links if l["a"] in index and l["b"] in index]
-        clip = {"nodes": [{"type": n.type, "dx": n.x - bx, "dy": n.y - by, "mode": n.mode} for n in nodes],
+        clip = {"nodes": [{"type": n.type, "dx": n.x - bx, "dy": n.y - by, "mode": n.mode, "flip": n.flip}
+                         for n in nodes],
                 "links": links, "cut": [n.id for n in nodes] if cut else None}
         msel = set(ids)
         if cut:
@@ -1031,6 +1123,7 @@ def main():
         for it in items:
             nn = sim.add(it["type"], ax + it["dx"], ay + it["dy"])
             nn.mode = it["mode"]
+            nn.flip = it.get("flip", False)
             new_ids.append(nn.id)
         for a, b in clip["links"]:
             sim.connect(new_ids[a], new_ids[b])
@@ -1066,6 +1159,7 @@ def main():
             items.append(("Paste (%s)" % money_fmt(paste_cost()), "paste", True))
         else:
             items.append(("Paste", "paste", False))
+        items.append(("Flip direction (F)", "flip", has))
         items.append(("Delete", "delete", has))
         if link is None:
             items.append(("Select all", "all", bool(sim.nodes)))
@@ -1089,6 +1183,8 @@ def main():
             do_paste(c["w"])
         elif act == "delete":
             do_delete()
+        elif act == "flip":
+            do_flip()
         elif act == "delwire":
             if c["link"] in sim.links:
                 sim.links.remove(c["link"])
@@ -1182,7 +1278,7 @@ def main():
                                     panel.y + 90 + int(r["pos"][1] * 105) - res_scroll, box_w, 72)
                      for k, r in RESEARCH.items()}
         # menu / settings / rebirth
-        m_panel = pygame.Rect(0, 0, 400, 500)
+        m_panel = pygame.Rect(0, 0, 400, 540)
         m_panel.center = (SIDE + (W - SIDE) // 2, H // 2)
         m_resume = pygame.Rect(m_panel.x + 30, m_panel.y + 64, 340, 40)
         m_full = pygame.Rect(m_panel.x + 30, m_panel.y + 112, 340, 40)
@@ -1195,6 +1291,49 @@ def main():
         rb_go = pygame.Rect(panel.x + 20, panel.y + 150, 300, 44)
         rb_rows = {k: pygame.Rect(panel.x + 20, panel.y + 262 + i * 62, panel.w - 40, 54)
                    for i, k in enumerate(REBIRTH_ORDER)}
+        # stats overlay: tabs and the node upgrade tree
+        stat_tabs = {"files": pygame.Rect(panel.right - 232, panel.y + 14, 104, 30),
+                     "nodes": pygame.Rect(panel.right - 120, panel.y + 14, 104, 30)}
+        nv_view = pygame.Rect(panel.x + 10, panel.y + 84, panel.w - 20, panel.h - 94)
+        nt_items, nt_heads, nt_rows, nt_lines = [], [], [], []
+        nt_max = 0
+        if overlay == "stats" and stat_tab == "nodes":
+            ncol_w = (nv_view.w - 12) // 3
+            nt_total = 0
+            for ci, (cname, tlist) in enumerate((("Data", ORDER), ("Parts", ORDER_PARTS), ("Phones", ORDER_PHONE))):
+                cx = nv_view.x + 6 + ci * ncol_w
+                y = nv_view.y + 4
+                nt_heads.append(("col", pygame.Rect(cx, y, ncol_w - 12, 24), cname))
+                y += 32
+                for t in tlist:
+                    group = sorted((n for n in sim.nodes.values() if n.type == t), key=lambda n: n.id)
+                    if not group:
+                        continue
+                    hdr = pygame.Rect(cx, y, ncol_w - 12, 26)
+                    nt_heads.append(("grp", hdr, t))
+                    nt_items.append(("grp_up", pygame.Rect(hdr.right - 70, hdr.y + 2, 68, 22), t))
+                    y += 30
+                    top = y - 4
+                    for n in group:
+                        rr = pygame.Rect(cx + 14, y, ncol_w - 26, 24)
+                        nt_items.append(("row_go", pygame.Rect(rr.x, rr.y, 52, rr.h), n))
+                        nt_items.append(("row_up", pygame.Rect(rr.right - 104, rr.y, 104, rr.h), n))
+                        nt_rows.append((rr, n))
+                        nt_lines.append(pygame.Rect(cx + 6, rr.centery - 1, 8, 2))
+                        y += 26
+                    nt_lines.append(pygame.Rect(cx + 6, top, 2, (y - 26 + 12) - top))
+                    y += 8
+                nt_total = max(nt_total, y - nv_view.y)
+            nt_max = max(0, nt_total - nv_view.h + 6)
+            stat_scroll = max(0, min(nt_max, stat_scroll))
+            for item in nt_items:
+                item[1].move_ip(0, -stat_scroll)
+            for item in nt_heads:
+                item[1].move_ip(0, -stat_scroll)
+            for rr, _n in nt_rows:
+                rr.move_ip(0, -stat_scroll)
+            for lr in nt_lines:
+                lr.move_ip(0, -stat_scroll)
         # phone lab (designer)
         lab_view = pygame.Rect(panel.x + 20, panel.y + 80, int(panel.w * 0.50), panel.h - 130)
         rx = lab_view.right + 20
@@ -1247,7 +1386,7 @@ def main():
                 elif overlay is None and (ev.mod & pygame.KMOD_CTRL) and ev.key == pygame.K_x:
                     do_copy(cut=True)
                 elif overlay is None and (ev.mod & pygame.KMOD_CTRL) and ev.key == pygame.K_v:
-                    do_paste(to_world(mouse) if mouse[0] > SIDE else (W // 2 - SIDE - cam[0], H // 2 - cam[1]))
+                    do_paste(to_world(mouse) if mouse[0] > SIDE else to_world((W // 2, H // 2)))
                 elif overlay is None and (ev.mod & pygame.KMOD_CTRL) and ev.key == pygame.K_a:
                     msel = set(sim.nodes)
                 elif overlay is None and ev.key == pygame.K_DELETE:
@@ -1267,7 +1406,13 @@ def main():
                 elif ev.key == pygame.K_r:
                     open_overlay("res")
                 elif ev.key == pygame.K_i:
-                    open_overlay("stats")
+                    open_stats("files")
+                elif ev.key == pygame.K_n:
+                    open_stats("nodes")
+                elif ev.key == pygame.K_f and overlay is None:
+                    do_flip()
+                elif ev.key == pygame.K_0 and overlay is None:
+                    set_zoom(1.0, (SIDE + (W - SIDE) // 2, H // 2))
                 elif ev.key == pygame.K_o:
                     open_overlay("settings")
                 elif ev.key == pygame.K_b:
@@ -1287,6 +1432,10 @@ def main():
             elif ev.type == pygame.MOUSEWHEEL:
                 if overlay == "res":
                     res_scroll -= ev.y * 60
+                elif overlay == "stats" and stat_tab == "nodes":
+                    stat_scroll -= ev.y * 40
+                elif overlay is None and ctx is None and pygame.mouse.get_pos()[0] > SIDE:
+                    set_zoom(zoom * 1.1 ** ev.y, pygame.mouse.get_pos())
             elif ev.type == pygame.VIDEORESIZE:
                 if not fs and (ev.w < MIN_W or ev.h < MIN_H):
                     screen = pygame.display.set_mode((max(ev.w, MIN_W), max(ev.h, MIN_H)), pygame.RESIZABLE)
@@ -1383,7 +1532,32 @@ def main():
                                 overlay = None
                     continue
                 if overlay == "stats":
-                    overlay = None
+                    if ev.button == 1:
+                        hit = False
+                        for tn, tr in stat_tabs.items():
+                            if tr.collidepoint(mouse):
+                                stat_tab, stat_scroll, hit = tn, 0, True
+                        if stat_tab == "nodes" and nv_view.collidepoint(mouse):
+                            for kind, rr, obj in nt_items:
+                                if not rr.collidepoint(mouse):
+                                    continue
+                                hit = True
+                                if kind == "row_up":
+                                    if not sim.upgrade(obj):
+                                        if obj.level >= sim.level_cap:
+                                            toast("Already at max level (cap %d)" % sim.level_cap)
+                                        else:
+                                            toast("Need %s to upgrade" % money_fmt(sim.upgrade_cost(obj)))
+                                elif kind == "row_go":
+                                    sel, msel = obj.id, set()
+                                    cam[0] = (W - SIDE) / 2 - (obj.x + NW / 2) * zoom
+                                    cam[1] = H / 2 - (obj.y + NH / 2) * zoom
+                                    overlay = None
+                                elif kind == "grp_up":
+                                    upgrade_group(obj)
+                                break
+                        if not hit and not panel.collidepoint(mouse):
+                            overlay = None
                     continue
                 if overlay == "res":
                     if ev.button == 1:
@@ -1414,10 +1588,12 @@ def main():
                         sim.upgrade(sim.nodes[sel])
                     if mode_btn.collidepoint(mouse) and sel in sim.nodes:
                         sim.cycle(sim.nodes[sel])
+                    if flip_btn.collidepoint(mouse) and sel in sim.nodes:
+                        do_flip()
                     if res_btn.collidepoint(mouse):
                         open_overlay("res")
                     if stats_btn.collidepoint(mouse):
-                        open_overlay("stats")
+                        open_stats("files")
                     if rb_btn.collidepoint(mouse):
                         open_overlay("rebirth")
                     if menu_btn.collidepoint(mouse):
@@ -1518,20 +1694,29 @@ def main():
             save(sim)
 
         # ================= draw =================
-        screen.fill((22, 24, 32))
+        _bgname, bg_col, grid_col = BACKGROUNDS[cfg["bg"]]
+        screen.fill(bg_col)
+        Z = zoom
         ox, oy = SIDE + cam[0], cam[1]
+        canvas = pygame.Rect(SIDE, 0, W - SIDE, H)
         if cfg["grid"]:
-            gx, gy = int(ox % 40), int(oy % 40)
-            for x in range(SIDE + gx, W, 40):
-                pygame.draw.line(screen, (30, 33, 44), (x, 0), (x, H))
-            for y in range(gy, H, 40):
-                pygame.draw.line(screen, (30, 33, 44), (SIDE, y), (W, y))
-        off = lambda p: (p[0] + ox, p[1] + oy)
+            step = 40 * Z
+            if step >= 10:
+                gx = ox + math.ceil((SIDE - ox) / step) * step
+                while gx < W:
+                    pygame.draw.line(screen, grid_col, (int(gx), 0), (int(gx), H))
+                    gx += step
+                gy = oy % step
+                while gy < H:
+                    pygame.draw.line(screen, grid_col, (SIDE, int(gy)), (W, int(gy)))
+                    gy += step
+        off = lambda p: (p[0] * Z + ox, p[1] * Z + oy)
         cnt = {}
+        wire_w = max(1, int(3 * Z))
         for l in sim.links:
             na = sim.nodes[l["a"]]
-            pts = wire_pts(na.out_port(), sim.nodes[l["b"]].in_port(), cfg["wire"])
-            pygame.draw.lines(screen, (90, 100, 130), False, [off(p) for p in pts], 3)
+            pts = wire_of(l)
+            pygame.draw.lines(screen, (90, 100, 130), False, [off(p) for p in pts], wire_w)
             if na.type in ("filter", "split"):
                 idx = cnt.get(na.id, 0)
                 cnt[na.id] = idx + 1
@@ -1539,47 +1724,62 @@ def main():
                     txt, tc = (("match", (120, 230, 140)), ("other", (240, 130, 130)))[min(idx, 1)]
                 else:
                     txt, tc = str(idx + 1), (240, 190, 200)
-                screen.blit(small.render(txt, True, tc), off(path_at(pts, 0.12)))
+                if Z >= 0.6:
+                    screen.blit(small.render(txt, True, tc), off(path_at(pts, 0.12)))
             if cfg["dots"]:
                 for e in l["items"]:
                     pygame.draw.circle(screen, ITEM_COLORS.get(e["it"].get("kind"), (255, 255, 255)),
-                                       off(path_at(pts, e["p"])), int(3 + min(e["it"]["size"], 5) * 0.8))
+                                       off(path_at(pts, e["p"])), max(2, int((3 + min(e["it"]["size"], 5) * 0.8) * Z)))
         if linking in sim.nodes:
             pygame.draw.line(screen, (200, 200, 255), off(sim.nodes[linking].out_port()), mouse, 2)
+        port_r = max(3, int(8 * Z))
         for n in sim.nodes.values():
             info = TYPES[n.type]
-            r = n.rect().move(ox, oy)
+            r = pygame.Rect(int(n.x * Z + ox), int(n.y * Z + oy), max(2, int(NW * Z)), max(2, int(NH * Z)))
+            if not r.inflate(60, 60).colliderect(canvas):
+                continue
             cutting = clip is not None and clip["cut"] is not None and n.id in clip["cut"]
             if n.id in msel:
-                pygame.draw.rect(screen, (150, 220, 255), r.inflate(10, 10), 2, border_radius=11)
-            pygame.draw.rect(screen, (30, 33, 44) if cutting else (40, 44, 58), r, border_radius=8)
-            pygame.draw.rect(screen, tuple(c // 2 for c in info["color"]) if cutting else info["color"], r,
+                pygame.draw.rect(screen, (150, 220, 255), r.inflate(int(10 * Z) + 2, int(10 * Z) + 2), 2,
+                                 border_radius=int(11 * Z) + 1)
+            face = pygame.Surface((NW, NH), pygame.SRCALPHA)
+            fr = pygame.Rect(0, 0, NW, NH)
+            pygame.draw.rect(face, (30, 33, 44) if cutting else (40, 44, 58), fr, border_radius=8)
+            pygame.draw.rect(face, tuple(c // 2 for c in info["color"]) if cutting else info["color"], fr,
                              3 if n.id != sel else 5, border_radius=8)
             title = font.render(info["name"], True, (235, 235, 245))
             if title.get_width() > NW - 14:
                 title = mid.render(info["name"], True, (235, 235, 245))
-            screen.blit(title, (r.x + 8, r.y + 6))
-            screen.blit(small.render("Lv %d/%d  x%.1f" % (n.level, sim.level_cap, n.speed), True, (170, 175, 195)),
-                        (r.x + 8, r.y + 28))
-            screen.blit(small.render(node_line(n), True, (170, 175, 195)), (r.x + 8, r.y + 44))
+            face.blit(title, (8, 6))
+            face.blit(small.render("Lv %d/%d  x%.1f" % (n.level, sim.level_cap, n.speed), True, (170, 175, 195)),
+                      (8, 28))
+            face.blit(small.render(node_line(n), True, (170, 175, 195)), (8, 44))
             frac = n.timer / n.need if n.need else 0
             if n.type in SOURCES or n.busy is not None:
-                pygame.draw.rect(screen, info["color"], (r.x + 6, r.bottom - 8, (NW - 12) * min(1, frac), 4))
+                pygame.draw.rect(face, info["color"], (6, NH - 8, (NW - 12) * min(1, frac), 4))
+            if Z != 1.0:
+                face = pygame.transform.smoothscale(face, r.size)
+            screen.blit(face, r.topleft)
             if info["inp"]:
-                pygame.draw.circle(screen, (200, 205, 225), off(n.in_port()), 8)
+                pygame.draw.circle(screen, (200, 205, 225), off(n.in_port()), port_r)
             if info["out"]:
-                pygame.draw.circle(screen, info["color"], off(n.out_port()), 8)
+                pygame.draw.circle(screen, info["color"], off(n.out_port()), port_r)
         if marquee is not None:
-            mr = pygame.Rect(min(marquee[0][0], marquee[1][0]) + ox, min(marquee[0][1], marquee[1][1]) + oy,
-                             abs(marquee[1][0] - marquee[0][0]), abs(marquee[1][1] - marquee[0][1]))
+            mx0, my0 = marquee[0]
+            mx1, my1 = marquee[1]
+            mr = pygame.Rect(int(min(mx0, mx1) * Z + ox), int(min(my0, my1) * Z + oy),
+                             int(abs(mx1 - mx0) * Z), int(abs(my1 - my0) * Z))
             msurf = pygame.Surface(mr.size, pygame.SRCALPHA)
             msurf.fill((120, 190, 255, 45))
             screen.blit(msurf, mr.topleft)
             pygame.draw.rect(screen, (150, 220, 255), mr, 1)
         if tool:
-            ghost = pygame.Rect(0, 0, NW, NH)
+            ghost = pygame.Rect(0, 0, int(NW * Z), int(NH * Z))
             ghost.center = mouse
             pygame.draw.rect(screen, TYPES[tool]["color"], ghost, 2, border_radius=8)
+        if now_s() - zoom_t < 1.5:
+            screen.blit(mid.render("Zoom %d%%   (0 resets)" % round(zoom * 100), True, (200, 205, 225)),
+                        (SIDE + 12, H - 26))
 
         # ---- sidebar ----
         pygame.draw.rect(screen, (30, 33, 45), (0, 0, SIDE, H))
@@ -1618,6 +1818,9 @@ def main():
                 pygame.draw.rect(screen, (70, 60, 100), mode_btn, border_radius=6)
                 screen.blit(mid.render("T: " + MODES[n.type][n.mode], True, (235, 235, 245)),
                             (mode_btn.x + 8, mode_btn.y + 8))
+        if sel in sim.nodes:
+            pygame.draw.rect(screen, (55, 80, 100), flip_btn, border_radius=6)
+            screen.blit(mid.render("Flip direction (F)", True, (235, 235, 245)), (flip_btn.x + 8, flip_btn.y + 7))
         ready = any(sim.research_state(k) == "ready" for k in RESEARCH)
         pygame.draw.rect(screen, (50, 70, 110), res_btn, border_radius=6)
         pygame.draw.rect(screen, (255, 200, 80) if ready else (90, 110, 150), res_btn, 2, border_radius=6)
@@ -1711,11 +1914,11 @@ def main():
                 ty = track.y + int((track.h - th) * res_scroll / max_scroll)
                 pygame.draw.rect(screen, (130, 140, 170), (track.x, ty, 6, th), border_radius=3)
 
-        if overlay == "stats":
+        if overlay == "stats" and stat_tab == "files":
             veil(pygame.Rect(SIDE, 0, W - SIDE, H))
             box(panel)
-            screen.blit(big.render("File stats", True, (235, 235, 245)), (panel.x + 20, panel.y + 14))
-            screen.blit(font.render("Bigger files upload slower but pay more  -  I / Esc / click to close",
+            screen.blit(big.render("Stats", True, (235, 235, 245)), (panel.x + 20, panel.y + 14))
+            screen.blit(font.render("Bigger files upload slower but pay more  -  I / Esc / click outside to close",
                                     True, (130, 200, 255)), (panel.x + 20, panel.y + 52))
             for i, (k, kd) in enumerate(STAT_ROWS):
                 y = panel.y + 100 + i * 46
@@ -1745,6 +1948,65 @@ def main():
             screen.blit(small.render("Rebirths: %d    Earned this run: %s    Lifetime: %s" %
                                      (sim.rebirths, money_fmt(sim.total), money_fmt(sim.lifetime + sim.total)),
                                      True, (200, 190, 150)), (panel.x + 20, panel.y + 566))
+
+        if overlay == "stats" and stat_tab == "nodes":
+            veil(pygame.Rect(SIDE, 0, W - SIDE, H))
+            box(panel)
+            screen.blit(big.render("Stats", True, (235, 235, 245)), (panel.x + 20, panel.y + 14))
+            screen.blit(font.render("Click a price to upgrade a node  -  click #id to jump to it  -  scroll  -  N / Esc close",
+                                    True, (130, 200, 255)), (panel.x + 20, panel.y + 52))
+            screen.set_clip(nv_view)
+            if not sim.nodes:
+                screen.blit(font.render("No nodes yet. Place some from the sidebar.", True, (170, 175, 195)),
+                            (nv_view.x + 12, nv_view.y + 12))
+            for lr in nt_lines:
+                pygame.draw.rect(screen, (70, 78, 105), lr)
+            for kind, hr, obj in nt_heads:
+                if kind == "col":
+                    screen.blit(font.render(obj, True, (235, 235, 245)), (hr.x, hr.y))
+                    pygame.draw.line(screen, (90, 100, 130), (hr.x, hr.bottom), (hr.right, hr.bottom), 2)
+                else:
+                    cnt_n = sum(1 for n in sim.nodes.values() if n.type == obj)
+                    pygame.draw.circle(screen, TYPES[obj]["color"], (hr.x + 7, hr.centery), 6)
+                    screen.blit(mid.render("%s  x%d" % (TYPES[obj]["name"], cnt_n), True, (235, 235, 245)),
+                                (hr.x + 20, hr.y + 5))
+            for rr, n in nt_rows:
+                pygame.draw.rect(screen, (44, 48, 64), rr, border_radius=5)
+                screen.blit(small.render("#%d" % n.id, True, (200, 205, 225)), (rr.x + 24, rr.y + 6))
+                screen.blit(small.render("Lv %d/%d" % (n.level, sim.level_cap), True, (170, 175, 195)),
+                            (rr.x + 58, rr.y + 6))
+                pygame.draw.circle(screen, TYPES[n.type]["color"], (rr.x + 12, rr.centery), 5)
+            for kind, rr, obj in nt_items:
+                hot = rr.collidepoint(mouse) and nv_view.collidepoint(mouse)
+                if kind == "row_go":
+                    if hot:
+                        pygame.draw.rect(screen, (70, 84, 120), rr, 2, border_radius=5)
+                elif kind == "row_up":
+                    at_cap = obj.level >= sim.level_cap
+                    can = not at_cap and sim.money >= sim.upgrade_cost(obj)
+                    pygame.draw.rect(screen, (70, 130, 90) if can else (54, 57, 70), rr.inflate(-4, -4),
+                                     border_radius=5)
+                    if hot:
+                        pygame.draw.rect(screen, (170, 235, 190) if can else (110, 115, 135),
+                                         rr.inflate(-4, -4), 2, border_radius=5)
+                    txt = "MAX" if at_cap else "Up %s" % money_fmt(sim.upgrade_cost(obj))
+                    screen.blit(small.render(txt, True, (235, 235, 245) if can else (150, 152, 165)),
+                                (rr.x + 10, rr.y + 6))
+                else:
+                    pygame.draw.rect(screen, (60, 100, 85) if hot else (50, 82, 72), rr, border_radius=5)
+                    screen.blit(small.render("All +1", True, (235, 235, 245)), (rr.x + 14, rr.y + 5))
+            screen.set_clip(None)
+            if nt_max > 0:
+                track = pygame.Rect(panel.right - 12, nv_view.y, 6, nv_view.h)
+                pygame.draw.rect(screen, (50, 54, 70), track, border_radius=3)
+                th = max(30, int(track.h * nv_view.h / (nv_view.h + nt_max)))
+                ty = track.y + int((track.h - th) * stat_scroll / nt_max)
+                pygame.draw.rect(screen, (130, 140, 170), (track.x, ty, 6, th), border_radius=3)
+        if overlay == "stats":
+            for tn, tr in stat_tabs.items():
+                pygame.draw.rect(screen, (80, 95, 140) if tn == stat_tab else (45, 50, 68), tr, border_radius=6)
+                screen.blit(mid.render({"files": "Files", "nodes": "Nodes (N)"}[tn], True, (235, 235, 245)),
+                            (tr.x + 12, tr.y + 8))
 
         if overlay == "rebirth":
             veil(pygame.Rect(SIDE, 0, W - SIDE, H))
@@ -1873,9 +2135,10 @@ def main():
                                       "Alt or Shift + drag: select several nodes", "Ctrl+C / X / V, Delete, Ctrl+A",
                                       "Drag empty space or WASD: pan", "U: upgrade   T: change node mode",
                                       "R: research   I: stats   B: rebirth", "L: Phone Lab   O: settings",
-                                      "M: menu   F11: fullscreen", "Esc: cancel placing, close, deselect"]):
+                                      "M: menu   F11: fullscreen", "Esc: cancel placing, close, deselect",
+                                      "F: flip node direction   N: all nodes", "Mouse wheel: zoom   0: reset zoom"]):
                 screen.blit(small.render(line, True, (160, 165, 185)), (m_panel.x + 30, m_panel.y + 246 + i * 19))
-            screen.blit(small.render("NodeLab v0.8", True, (120, 125, 145)), (m_panel.x + 30, m_panel.bottom - 24))
+            screen.blit(small.render("NodeLab v0.8.1", True, (120, 125, 145)), (m_panel.x + 30, m_panel.bottom - 24))
 
         if ctx is not None:
             rects = ctx_rects()
