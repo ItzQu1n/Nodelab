@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NodeLab v0.8.2 - a 2D node-network idle game.
+"""NodeLab v0.8.3 - a 2D node-network idle game.
 Download files -> process them -> upload them for money. Research unlocks more. Phones come later."""
 import json
 import math
@@ -70,6 +70,8 @@ TYPES = {
                   desc="Hash in, coins out"),
     "seller": dict(name="Crypto Seller", cost=600, color=(110, 230, 120), inp=True, out=False,
                    desc="Sells coins at market price"),
+    "autoseller": dict(name="Auto Seller", cost=1800, color=(70, 255, 170), inp=True, out=False,
+                       desc="Sells coins at your set prices"),
     "lab": dict(name="Research Lab", cost=150, color=(120, 200, 255), inp=True, out=False,
                 desc="Files in, RP out"),
     "archiver": dict(name="Archiver", cost=400, color=(255, 215, 120), inp=True, out=True,
@@ -86,9 +88,11 @@ ORDER = ["download", "compress", "encrypt", "split", "merge", "filter", "buffer"
 ORDER_PARTS = ["chipfab", "screenmaker", "batterymaker", "casemaker", "cameramaker", "speakermaker",
                "partstore"]
 ORDER_PHONE = ["assembler", "tester", "shop", "phonelab", "marketing"]
-ORDER_CRYPTO = ["cpu", "gpu", "miner", "seller"]
-TAB_LISTS = {"data": ORDER, "parts": ORDER_PARTS, "phone": ORDER_PHONE, "crypto": ORDER_CRYPTO}
-CRYPTO_NODES = ("cpu", "gpu", "miner", "seller")
+ORDER_HW = ["cpu", "gpu"]
+ORDER_CRYPTO = ["miner", "seller", "autoseller"]
+TAB_LISTS = {"data": ORDER, "parts": ORDER_PARTS, "phone": ORDER_PHONE, "hw": ORDER_HW, "crypto": ORDER_CRYPTO}
+CRYPTO_NODES = ("cpu", "gpu", "miner", "seller", "autoseller")
+SELLERS = ("seller", "autoseller")
 RELAYS = ("split", "merge", "filter", "buffer", "shredder")
 BOOSTABLE = ("compress", "encrypt", "archiver", "upload", "lab", "tester", "shop", "phonelab", "assembler",
              "gpu", "miner")
@@ -103,8 +107,9 @@ COINS = {
     "btc": dict(name="Bitcoin", sym="BTC", color=(255, 160, 50), hashes=10, price=70.0, vol=0.30, need="bigcoins"),
 }
 COIN_ORDER = ["usdt", "doge", "ltc", "sol", "eth", "btc"]
-SELL_MODES = ["Instant", "Hold (manual)", "Auto above 110%", "Auto above 130%", "Auto above 160%"]
-SELL_THRESH = [0, None, 1.10, 1.30, 1.60]
+SELL_MODES = ["Instant", "Hold (manual)"]
+AUTO_MODES = ["Auto (your prices)", "Paused"]
+DEFAULT_RULES = {"usdt": 0, "doge": 130, "ltc": 130, "sol": 135, "eth": 140, "btc": 140}   # auto-sell at % of normal
 SOURCES = ("download", "chipfab", "screenmaker", "batterymaker", "casemaker", "cameramaker", "speakermaker")
 FILE_NODES = ("download", "compress", "encrypt", "archiver")
 PART_NODES = ("chipfab", "screenmaker", "batterymaker", "casemaker", "cameramaker", "speakermaker", "partstore")
@@ -179,14 +184,16 @@ UNLOCK = {"compress": "compress", "encrypt": "encrypt", "split": "routing", "mer
           "assembler": "phones", "tester": "phones", "shop": "phones", "batterymaker": "parts1",
           "casemaker": "parts1", "cameramaker": "parts2", "speakermaker": "parts2",
           "shredder": "routing", "archiver": "archiving", "phonelab": "phones", "marketing": "marketing",
-          "partstore": "phones", "cpu": "cpu", "gpu": "gpu", "miner": "crypto", "seller": "crypto"}
+          "partstore": "phones", "cpu": "cpu", "gpu": "gpu", "miner": "crypto", "seller": "crypto",
+          "autoseller": "autosell"}
 MODES = {"split": ["Round-robin", "Overflow"],
          "miner": [COINS[c]["name"] for c in COIN_ORDER],
          "seller": SELL_MODES,
+         "autoseller": AUTO_MODES,
          "assembler": ["Design A", "Design B", "Design C"],
          "filter": ["Big files", "Small files", "High value", "Docs & images", "Audio & video", "Programs"]}
 MODE_TAG = {"split": ["RR", "OVF"], "miner": [COINS[c]["sym"] for c in COIN_ORDER],
-            "seller": ["NOW", "HOLD", "110%", "130%", "160%"], "filter": ["BIG", "SMALL", "VALUE", "DOC", "MEDIA", "PROG"]}
+            "seller": ["NOW", "HOLD"], "autoseller": ["AUTO", "PAUSE"], "filter": ["BIG", "SMALL", "VALUE", "DOC", "MEDIA", "PROG"]}
 KINDS = {
     "text": dict(name="Document", size=1, value=3, color=(225, 225, 240)),
     "image": dict(name="Image", size=2, value=7, color=(120, 200, 255)),
@@ -344,7 +351,7 @@ RESEARCH = {
     "crypto": dict(name="Crypto Mining", cost=200, req=["gpu"], pos=(2, 8), desc="Miner, Seller, Tether"),
     "altcoins": dict(name="Altcoins", cost=150, req=["crypto"], pos=(1, 8), desc="Dogecoin, Litecoin"),
     "bigcoins": dict(name="Big Coins", cost=260, req=["altcoins"], pos=(0, 8), desc="Solana, Ethereum, Bitcoin"),
-    "autosell": dict(name="Auto Selling", cost=110, req=["crypto"], pos=(2, 9), desc="Seller auto-sell modes"),
+    "autosell": dict(name="Auto Selling", cost=110, req=["crypto"], pos=(2, 9), desc="Unlocks Auto Seller"),
     "phones": dict(name="Phone Factory", cost=150, req=["encrypt", "buffers"], pos=(2, 0.5),
                    desc="Phone nodes, Part Storage, Lab"),
 }
@@ -358,6 +365,36 @@ def money_fmt(v):
     return "$%d" % v
 
 
+HW = {   # overclock tree: bought with money, applies to every CPU / GPU / Miner.  req = [(upgrade, min level)]
+    "cpu_clock": dict(name="Clock Speed", desc="CPU works faster", max=10, base=1500, grow=1.6, req=[],
+                      pos=(0, 0), fx=lambda lv: "+%d%% speed" % (20 * lv)),
+    "cpu_cores": dict(name="Extra Cores", desc="More cycles from each chip", max=8, base=2500, grow=1.65,
+                      req=[("cpu_clock", 2)], pos=(0, 1), fx=lambda lv: "+%d cycles/chip" % lv),
+    "cpu_boost": dict(name="Overclock Power", desc="Boosted nodes run faster", max=8, base=4000, grow=1.7,
+                      req=[("cpu_cores", 2)], pos=(0, 2), fx=lambda lv: "boost x%.2f" % (2 + 0.25 * lv)),
+    "cpu_time": dict(name="Boost Duration", desc="Each cycle boosts longer", max=10, base=3000, grow=1.6,
+                     req=[("cpu_boost", 1)], pos=(0, 3), fx=lambda lv: "%d s per cycle" % (BOOST_SECS + lv)),
+    "cpu_cap": dict(name="Boost Stacking", desc="Store more boost time", max=8, base=5000, grow=1.65,
+                    req=[("cpu_time", 2)], pos=(0, 4), fx=lambda lv: "cap %d s" % (BOOST_CAP + 20 * lv)),
+    "gpu_clock": dict(name="Memory Clock", desc="GPU works faster", max=10, base=1800, grow=1.6, req=[],
+                      pos=(1, 0), fx=lambda lv: "+%d%% speed" % (20 * lv)),
+    "gpu_cores": dict(name="Shader Cores", desc="More hash from each chip", max=10, base=3000, grow=1.6,
+                      req=[("gpu_clock", 2)], pos=(1, 1), fx=lambda lv: "%d hash/chip" % (GPU_HASHES + 2 * lv)),
+    "gpu_eff": dict(name="Hash Efficiency", desc="Coins need fewer hashes", max=10, base=4500, grow=1.65,
+                    req=[("gpu_cores", 2)], pos=(1, 2), fx=lambda lv: "-%d%% hashes/coin" % (4 * lv)),
+    "hw_eff": dict(name="Efficient Silicon", desc="More output from CPU + GPU", max=10, base=8000, grow=1.7,
+                   req=[("cpu_cores", 3), ("gpu_cores", 3)], pos=(1, 3), fx=lambda lv: "+%d%% output" % (5 * lv)),
+    "quantum": dict(name="Quantum Core", desc="Big output bonus", max=1, base=400000, grow=1.0,
+                    req=[("hw_eff", 5), ("cpu_boost", 5), ("gpu_eff", 5)], pos=(1, 4),
+                    fx=lambda lv: "+50% output" if lv else "x1.5 CPU + GPU output"),
+    "miner_rate": dict(name="Hash Rate", desc="Miners work faster", max=10, base=2000, grow=1.6, req=[],
+                       pos=(2, 0), fx=lambda lv: "+%d%% speed" % (25 * lv)),
+    "miner_yield": dict(name="Block Reward", desc="Coins sell for more", max=10, base=3500, grow=1.65,
+                        req=[("miner_rate", 2)], pos=(2, 1), fx=lambda lv: "+%d%% coin value" % (4 * lv)),
+}
+HW_COLS = ["CPU", "GPU", "Mining"]
+
+
 class Node:
     def __init__(self, nid, t, x, y, level=1):
         self.id, self.type, self.x, self.y, self.level = nid, t, x, y, level
@@ -368,7 +405,7 @@ class Node:
         self.rr_in = -1
         self.flip = False
         self.outbox, self.etimer, self.acc = [], 0.0, 0.0     # CPU / GPU / Miner output
-        self.boost = 0.0                                       # seconds of double speed from CPU cycles
+        self.boost, self.bmult = 0.0, 2.0                      # seconds of boosted speed from CPU cycles
         self.coins = {}                                        # Crypto Seller holdings
 
     @property
@@ -377,7 +414,7 @@ class Node:
 
     @property
     def eff_speed(self):
-        return self.speed * (2.0 if self.boost > 0 else 1.0)
+        return self.speed * (self.bmult if self.boost > 0 else 1.0)
 
     def rect(self):
         return pygame.Rect(self.x, self.y, NW, NH)
@@ -396,6 +433,7 @@ class Sim:
         self.rp, self.research = 0.0, set()
         self.by_kind = {k: [0, 0.0] for k in list(KINDS) + ["phone", "archive", "crypto"]}
         self.market, self.mkt_t = self.fresh_market(), 0.0
+        self.hw, self.rules = {}, dict(DEFAULT_RULES)
         self.parts_spent = 0.0
         self.demand, self.critic, self.phones_sold = 1.0, 50.0, 0
         self.reviews, self.events = [], []
@@ -417,13 +455,13 @@ class Sim:
         return "crypto" in self.research and (need is None or need in self.research)
 
     def held(self, c):
-        return sum(n.coins.get(c, 0) for n in self.nodes.values() if n.type == "seller")
+        return sum(n.coins.get(c, 0) for n in self.nodes.values() if n.type in SELLERS)
 
     def sell_coins(self, n, c):
         cnt = n.coins.get(c, 0)
         if cnt <= 0:
             return 0.0
-        pay = cnt * self.market[c]["price"] * self.income_mult
+        pay = cnt * self.market[c]["price"] * self.coin_mult * self.income_mult
         n.coins[c] = 0
         self.money += pay
         self.total += pay
@@ -435,10 +473,76 @@ class Sim:
     def sell_all(self, c=None):
         pay = 0.0
         for n in list(self.nodes.values()):
-            if n.type == "seller":
+            if n.type in SELLERS:
                 for cc in ([c] if c else list(n.coins)):
                     pay += self.sell_coins(n, cc)
         return pay
+
+    # ----- hardware (overclock tree) -----
+    def hw_lvl(self, k):
+        return self.hw.get(k, 0)
+
+    def hw_cost(self, k):
+        d = HW[k]
+        return int(d["base"] * d["grow"] ** self.hw_lvl(k))
+
+    def hw_state(self, k):
+        d, lv = HW[k], self.hw_lvl(k)
+        if lv >= d["max"]:
+            return "max"
+        if not all(self.hw_lvl(q) >= m for q, m in d["req"]):
+            return "locked"
+        return "ready" if self.money >= self.hw_cost(k) else "poor"
+
+    def buy_hw(self, k):
+        if self.hw_state(k) != "ready":
+            return False
+        self.money -= self.hw_cost(k)
+        self.hw[k] = self.hw_lvl(k) + 1
+        return True
+
+    @property
+    def hw_eff(self):
+        return 1 + 0.05 * self.hw_lvl("hw_eff") + (0.5 if self.hw_lvl("quantum") else 0.0)
+
+    @property
+    def cycles_per_chip(self):
+        return max(1, round((CPU_CYCLES + self.hw_lvl("cpu_cores")) * self.hw_eff))
+
+    @property
+    def hashes_per_chip(self):
+        return max(1, round((GPU_HASHES + 2 * self.hw_lvl("gpu_cores")) * self.hw_eff))
+
+    @property
+    def cpu_speed_mult(self):
+        return 1 + 0.2 * self.hw_lvl("cpu_clock")
+
+    @property
+    def gpu_speed_mult(self):
+        return 1 + 0.2 * self.hw_lvl("gpu_clock")
+
+    @property
+    def miner_speed_mult(self):
+        return 1 + 0.25 * self.hw_lvl("miner_rate")
+
+    @property
+    def boost_mult(self):
+        return 2.0 + 0.25 * self.hw_lvl("cpu_boost")
+
+    @property
+    def boost_secs(self):
+        return BOOST_SECS + self.hw_lvl("cpu_time")
+
+    @property
+    def boost_cap(self):
+        return BOOST_CAP + 20 * self.hw_lvl("cpu_cap")
+
+    @property
+    def coin_mult(self):
+        return 1 + 0.04 * self.hw_lvl("miner_yield")
+
+    def coin_need(self, c):
+        return COINS[c]["hashes"] * (1 - 0.04 * self.hw_lvl("gpu_eff"))
 
     def _market_tick(self, dt):
         for c, m in self.market.items():
@@ -495,6 +599,7 @@ class Sim:
         s.by_kind = {k: list(v) for k, v in self.by_kind.items()}
         s.parts_spent, s.phones_sold = self.parts_spent, self.phones_sold
         s.market = {c: dict(x=m["x"], price=m["price"], hist=list(m["hist"])) for c, m in self.market.items()}
+        s.rules = dict(self.rules)
         s.money = 100.0 + 500 * s.lvl("start")
         s.events.append("Reborn! +%d rebirth points" % gain)
         return s
@@ -598,11 +703,8 @@ class Sim:
                 if self.coin_ok(COIN_ORDER[n.mode]):
                     break
             n.acc = 0.0
-        elif n.type == "seller":
-            for _ in range(len(SELL_MODES)):
-                n.mode = (n.mode + 1) % len(SELL_MODES)
-                if n.mode < 2 or "autosell" in self.research:
-                    break
+        elif n.type in SELLERS:
+            n.mode = (n.mode + 1) % len(MODES[n.type])
         elif n.type == "assembler":
             n.mode = (n.mode + 1) % len(DESIGN_NAMES)
         else:
@@ -614,14 +716,14 @@ class Sim:
         t = n.type
         cap = {"buffer": 20, "archiver": 8, "partstore": 30}.get(t, self.qcap)
         if k == "cycle" and t not in RELAYS:
-            return t in BOOSTABLE and n.boost < BOOST_CAP - 1
+            return t in BOOSTABLE and n.boost < self.boost_cap - 1
         if t == "cpu":
             return k == "chip" and len(n.queue) < cap
         if t == "gpu":
             return k == "chip" and len(n.queue) < cap
         if t == "miner":
             return k == "hash" and len(n.queue) < cap
-        if t == "seller":
+        if t in SELLERS:
             return k == "coin" and len(n.queue) < cap
         if t == "assembler":
             needs = design_stats(self.designs[n.mode])["needs"]
@@ -664,7 +766,7 @@ class Sim:
             return False
         if na.type == "filter" and len(self.outs(na)) >= 2:
             return False
-        no_cpu = ("gpu", "miner", "seller")          # crypto nodes whose output a normal node can't use
+        no_cpu = ("gpu", "miner", "seller", "autoseller")          # crypto nodes whose output a normal node can't use
         if nb.type in ("compress", "encrypt", "upload", "lab", "archiver") and na.type in PART_NODES + PHONE_NODES + no_cpu:
             return False
         if nb.type == "assembler" and na.type in FILE_NODES + PHONE_NODES + no_cpu:
@@ -673,15 +775,15 @@ class Sim:
             return False
         if nb.type in ("tester", "shop", "phonelab") and na.type in FILE_NODES + PART_NODES + no_cpu:
             return False
-        chip_bad = FILE_NODES + PHONE_NODES + ("miner", "seller") + tuple(
+        chip_bad = FILE_NODES + PHONE_NODES + ("miner", "seller", "autoseller") + tuple(
             t for t in PART_NODES if t not in ("chipfab", "partstore"))
         if nb.type == "cpu" and (na.type in chip_bad or na.type in ("cpu", "gpu")):
             return False
         if nb.type == "gpu" and (na.type in chip_bad or na.type == "gpu"):
             return False
-        if nb.type == "miner" and na.type in FILE_NODES + PHONE_NODES + PART_NODES + ("miner", "seller"):
+        if nb.type == "miner" and na.type in FILE_NODES + PHONE_NODES + PART_NODES + ("miner",) + SELLERS:
             return False
-        if nb.type == "seller" and na.type in FILE_NODES + PHONE_NODES + PART_NODES + ("cpu", "gpu", "seller"):
+        if nb.type in SELLERS and na.type in FILE_NODES + PHONE_NODES + PART_NODES + ("cpu", "gpu") + SELLERS:
             return False
         if nb.type == "tester" and na.type == "tester":
             return False
@@ -690,7 +792,7 @@ class Sim:
 
     def delete_node(self, nid):
         n = self.nodes[nid]
-        if n.type == "seller":          # don't lose coins: cash them in
+        if n.type in SELLERS:           # don't lose coins: cash them in
             for c in list(n.coins):
                 self.sell_coins(n, c)
         n = self.nodes.pop(nid)
@@ -755,7 +857,8 @@ class Sim:
         for n in self.nodes.values():
             sp = n.speed
             if n.boost > 0:
-                sp *= 2.0
+                sp *= self.boost_mult
+                n.bmult = self.boost_mult
                 if n.busy is not None:
                     n.boost = max(0.0, n.boost - dt)
             if n.type == "marketing":
@@ -793,35 +896,41 @@ class Sim:
                     n.etimer = 0.0
                 if n.busy is None and n.queue and len(n.outbox) < 12:
                     n.busy, n.timer, n.done = n.queue.pop(0), 0.0, False
-                    n.need = {"cpu": 2.0, "gpu": 2.5, "miner": 1.0}[n.type] / sp
+                    hwm = {"cpu": self.cpu_speed_mult, "gpu": self.gpu_speed_mult,
+                           "miner": self.miner_speed_mult}[n.type]
+                    n.need = {"cpu": 2.0, "gpu": 2.5, "miner": 1.0}[n.type] / (sp * hwm)
                 if n.busy is not None:
                     n.timer += dt
                     if n.timer >= n.need:
                         n.busy = None
                         if n.type == "cpu":
-                            n.outbox += [{"kind": "cycle", "size": 1, "value": 0} for _ in range(CPU_CYCLES)]
+                            n.outbox += [{"kind": "cycle", "size": 1, "value": 0} for _ in range(self.cycles_per_chip)]
                         elif n.type == "gpu":
-                            n.outbox += [{"kind": "hash", "size": 1, "value": 0} for _ in range(GPU_HASHES)]
+                            n.outbox += [{"kind": "hash", "size": 1, "value": 0} for _ in range(self.hashes_per_chip)]
                         else:
                             if not self.coin_ok(COIN_ORDER[n.mode]):
                                 n.mode, n.acc = 0, 0.0
                             n.acc += 1
                             cname = COIN_ORDER[n.mode]
-                            if n.acc >= COINS[cname]["hashes"]:
-                                n.acc -= COINS[cname]["hashes"]
+                            need = self.coin_need(cname)
+                            if n.acc >= need - 1e-9:
+                                n.acc -= need
                                 n.outbox.append({"kind": "coin", "coin": cname, "size": 1, "value": 0})
                 continue
-            if n.type == "seller":
+            if n.type in SELLERS:
                 while n.queue:
                     it = n.queue.pop(0)
                     n.coins[it["coin"]] = n.coins.get(it["coin"], 0) + 1
-                thr = SELL_THRESH[n.mode] if n.mode < len(SELL_THRESH) else None
-                for c in list(n.coins):
-                    if n.coins[c] <= 0:
-                        continue
-                    ratio = self.market[c]["price"] / COINS[c]["price"]
-                    if n.mode == 0 or (thr and (COINS[c]["vol"] == 0 or ratio >= thr)):
-                        self.sell_coins(n, c)
+                if n.mode == 0:
+                    for c in list(n.coins):
+                        if n.coins[c] <= 0:
+                            continue
+                        if n.type == "seller":                       # Crypto Seller: sell at whatever the price is
+                            self.sell_coins(n, c)
+                        else:                                        # Auto Seller: only at your set prices
+                            ratio = self.market[c]["price"] / COINS[c]["price"]
+                            if COINS[c]["vol"] == 0 or ratio * 100 >= self.rules.get(c, 130):
+                                self.sell_coins(n, c)
                 continue
             if n.type == "assembler" and n.busy is None:
                 d = self.designs[n.mode]
@@ -903,7 +1012,7 @@ class Sim:
                         if e["p"] >= 1.0 and self.can_accept(tgt, e["it"]):
                             del l["items"][i]
                             if e["it"]["kind"] == "cycle" and tgt.type not in RELAYS:
-                                tgt.boost = min(BOOST_CAP, tgt.boost + BOOST_SECS)
+                                tgt.boost = min(self.boost_cap, tgt.boost + self.boost_secs)
                             elif tgt.type == "assembler":
                                 tgt.stock[e["it"]["kind"]] += 1
                             else:
@@ -924,6 +1033,7 @@ class Sim:
                 "rb_upgrades": self.rb_upgrades, "lifetime": self.lifetime, "designs": self.designs,
                 "trend": self.trend, "trend_t": self.trend_t,
                 "market": {c: dict(x=m["x"], hist=m["hist"]) for c, m in self.market.items()},
+                "hw": self.hw, "rules": self.rules,
                 "nodes": [dict(id=n.id, type=n.type, x=n.x, y=n.y, level=n.level, mode=n.mode, flip=n.flip,
                                coins=n.coins)
                           for n in self.nodes.values()],
@@ -950,13 +1060,20 @@ class Sim:
                 s.market[c]["x"] = float(m.get("x", 0.0))
                 s.market[c]["price"] = COINS[c]["price"] * math.exp(s.market[c]["x"])
                 s.market[c]["hist"] = [float(v) for v in m.get("hist", [])][-90:] or [s.market[c]["price"]]
+        s.hw = {k: int(v) for k, v in d.get("hw", {}).items() if k in HW}
+        for c, v in d.get("rules", {}).items():
+            if c in COINS:
+                s.rules[c] = int(v)
         for i, dd in enumerate(d.get("designs", [])[:3]):
             s.designs[i].update({k: v for k, v in dd.items() if k in s.designs[i]})
         for nd in d["nodes"]:
             if nd["type"] not in TYPES:
                 continue
-            s.nodes[nd["id"]] = Node(nd["id"], nd["type"], nd["x"], nd["y"], nd["level"])
-            s.nodes[nd["id"]].mode = nd.get("mode", 0)
+            ntype, nmode = nd["type"], nd.get("mode", 0)
+            if ntype == "seller" and nmode >= 2:          # v0.8.2 auto-sell modes became the Auto Seller node
+                ntype, nmode = "autoseller", 0
+            s.nodes[nd["id"]] = Node(nd["id"], ntype, nd["x"], nd["y"], nd["level"])
+            s.nodes[nd["id"]].mode = nmode % len(MODES[ntype]) if ntype in MODES else nmode
             s.nodes[nd["id"]].flip = bool(nd.get("flip", False))
             s.nodes[nd["id"]].coins = {c: int(v) for c, v in nd.get("coins", {}).items() if c in COINS}
         for n in s.nodes.values():
@@ -1102,7 +1219,7 @@ def main():
     pygame.font.init()
     W, H = START_W, START_H
     screen = pygame.display.set_mode((W, H), pygame.RESIZABLE)
-    pygame.display.set_caption("NodeLab v0.8.2")
+    pygame.display.set_caption("NodeLab v0.8.3")
     clock = pygame.time.Clock()
     font, big, small = pygame.font.Font(None, 26), pygame.font.Font(None, 40), pygame.font.Font(None, 20)
     mid = pygame.font.Font(None, 22)
@@ -1124,14 +1241,14 @@ def main():
     dev_state = {"speed": 1}
     autosave = 0.0
     tab = "data"
-    TAB_LABELS = {"data": "Data", "parts": "Parts", "phone": "Phones", "crypto": "Crypto"}
-    tab_rects, _tx = {}, 6
-    for _tn, _tl in TAB_LABELS.items():
-        _tw = small.size(_tl)[0] + 8
-        tab_rects[_tn] = pygame.Rect(_tx, 62, _tw, 26)
-        _tx += _tw + 2
-    btn = {t: pygame.Rect(10, 94 + i * 32, SIDE - 20, 30)
-           for lst in (ORDER, ORDER_PARTS, ORDER_PHONE, ORDER_CRYPTO) for i, t in enumerate(lst)}
+    TAB_LABELS = {"data": "Data", "parts": "Parts", "phone": "Phones", "hw": "CPU / GPU", "crypto": "Crypto"}
+    tab_rects = {}
+    for _row, _names in enumerate((("data", "parts", "phone"), ("hw", "crypto"))):
+        _tw = (SIDE - 12 - 4 * (len(_names) - 1)) // len(_names)
+        for _i, _tn in enumerate(_names):
+            tab_rects[_tn] = pygame.Rect(6 + _i * (_tw + 4), 62 + _row * 28, _tw, 24)
+    btn = {t: pygame.Rect(10, 118 + i * 30, SIDE - 20, 28)
+           for lst in (ORDER, ORDER_PARTS, ORDER_PHONE, ORDER_HW, ORDER_CRYPTO) for i, t in enumerate(lst)}
     half = (SIDE - 26) // 2
     up_btn = pygame.Rect(10, 452, SIDE - 20, 30)
     mode_btn = pygame.Rect(10, 486, SIDE - 20, 30)
@@ -1141,7 +1258,7 @@ def main():
     rb_btn = pygame.Rect(16 + half, 592, half, 26)
     menu_btn = pygame.Rect(10, 622, half, 26)
     set_btn = pygame.Rect(16 + half, 622, half, 26)
-    lab_btn = pygame.Rect(10, 386, SIDE - 20, 30)
+    lab_btn = pygame.Rect(10, 400, SIDE - 20, 30)
 
     def now_s():
         return pygame.time.get_ticks() / 1000
@@ -1200,6 +1317,9 @@ def main():
             return
         if name == "market" and "crypto" not in sim.research:
             toast("Research Crypto Mining to open the Crypto Market")
+            return
+        if name == "hw" and "cpu" not in sim.research:
+            toast("Research Processors to unlock the Overclock Tree")
             return
         overlay = None if overlay == name else name
         tool = None
@@ -1440,10 +1560,10 @@ def main():
             return "in %d  out %d" % (len(n.queue) + (n.busy is not None), len(n.outbox))
         if n.type == "miner":
             return "%s %d/%d  out %d" % (COINS[COIN_ORDER[n.mode]]["sym"], int(n.acc),
-                                         COINS[COIN_ORDER[n.mode]]["hashes"], len(n.outbox))
-        if n.type == "seller":
-            val = sum(cnt * sim.market[c]["price"] for c, cnt in n.coins.items())
-            return "%s  $%d" % (MODE_TAG["seller"][n.mode], val)
+                                         math.ceil(sim.coin_need(COIN_ORDER[n.mode]) - 1e-9), len(n.outbox))
+        if n.type in SELLERS:
+            val = sum(cnt * sim.market[c]["price"] for c, cnt in n.coins.items()) * sim.coin_mult
+            return "%s  $%d" % (MODE_TAG[n.type][n.mode], val)
         q = len(n.queue) + (n.busy is not None)
         tag = MODE_TAG[n.type][n.mode] + "  " if n.type in MODE_TAG else ""
         extra = " -%d" % n.dropped if n.dropped else ""
@@ -1476,7 +1596,7 @@ def main():
                                     panel.y + 90 + int(r["pos"][1] * 105) - res_scroll, box_w, 72)
                      for k, r in RESEARCH.items()}
         # menu / settings / rebirth
-        m_panel = pygame.Rect(0, 0, 400, 560)
+        m_panel = pygame.Rect(0, 0, 400, 580)
         m_panel.center = (SIDE + (W - SIDE) // 2, H // 2)
         m_resume = pygame.Rect(m_panel.x + 30, m_panel.y + 64, 340, 40)
         m_full = pygame.Rect(m_panel.x + 30, m_panel.y + 112, 340, 40)
@@ -1489,11 +1609,18 @@ def main():
         rb_go = pygame.Rect(panel.x + 20, panel.y + 150, 300, 44)
         rb_rows = {k: pygame.Rect(panel.x + 20, panel.y + 262 + i * 62, panel.w - 40, 54)
                    for i, k in enumerate(REBIRTH_ORDER)}
+        # overclock tree layout
+        hw_col_w = min(270, (panel.w - 60) // 3)
+        hw_box_w = hw_col_w - 28
+        hw_rects = {k: pygame.Rect(panel.x + 30 + d["pos"][0] * hw_col_w, panel.y + 104 + int(d["pos"][1] * 100),
+                                   hw_box_w, 76) for k, d in HW.items()}
         # crypto market overlay layout
-        mk_row_h = max(52, min(84, (panel.h - 140) // len(COIN_ORDER)))
+        mk_row_h = max(72, min(84, (panel.h - 140) // len(COIN_ORDER)))
         mk_rows = {c: pygame.Rect(panel.x + 20, panel.y + 90 + i * mk_row_h, panel.w - 40, mk_row_h - 8)
                    for i, c in enumerate(COIN_ORDER)}
-        mk_sell = {c: pygame.Rect(r.right - 118, r.centery - 16, 108, 32) for c, r in mk_rows.items()}
+        mk_sell = {c: pygame.Rect(r.right - 118, r.y + 6, 108, 30) for c, r in mk_rows.items()}
+        mk_minus = {c: pygame.Rect(r.right - 118, r.y + 42, 24, 22) for c, r in mk_rows.items()}
+        mk_plus = {c: pygame.Rect(r.right - 34, r.y + 42, 24, 22) for c, r in mk_rows.items()}
         mk_all = pygame.Rect(panel.right - 190, panel.y + 18, 170, 32)
         # stats overlay: tabs and the node upgrade tree
         stat_tabs = {"files": pygame.Rect(panel.right - 232, panel.y + 14, 104, 30),
@@ -1505,14 +1632,14 @@ def main():
             ncol_w = (nv_view.w - 12) // 3
             nt_total = 0
             for ci, (cname, tlist) in enumerate((("Data", ORDER), ("Parts", ORDER_PARTS),
-                                                 ("Phones", ORDER_PHONE + ["|Crypto"] + ORDER_CRYPTO))):
+                                                 ("Phones", ORDER_PHONE + ["|CPU / GPU"] + ORDER_HW + ["|Crypto"] + ORDER_CRYPTO))):
                 cx = nv_view.x + 6 + ci * ncol_w
                 y = nv_view.y + 4
                 nt_heads.append(("col", pygame.Rect(cx, y, ncol_w - 12, 24), cname))
                 y += 32
                 for t in tlist:
                     if t.startswith("|"):
-                        if any(n.type in ORDER_CRYPTO for n in sim.nodes.values()):
+                        if any(n.type in (ORDER_HW if t == "|CPU / GPU" else ORDER_CRYPTO) for n in sim.nodes.values()):
                             y += 6
                             nt_heads.append(("col", pygame.Rect(cx, y, ncol_w - 12, 24), t[1:]))
                             y += 32
@@ -1622,6 +1749,8 @@ def main():
                     open_stats("nodes")
                 elif ev.key == pygame.K_c and not (ev.mod & pygame.KMOD_CTRL):
                     open_overlay("market")
+                elif ev.key == pygame.K_h:
+                    open_overlay("hw")
                 elif ev.key == pygame.K_f and overlay is None:
                     do_flip()
                 elif ev.key == pygame.K_0 and overlay is None:
@@ -1744,12 +1873,32 @@ def main():
                             if not hit and not panel.collidepoint(mouse):
                                 overlay = None
                     continue
+                if overlay == "hw":
+                    if ev.button == 1:
+                        for k, rr in hw_rects.items():
+                            if rr.collidepoint(mouse):
+                                if not sim.buy_hw(k):
+                                    st_ = sim.hw_state(k)
+                                    toast("Already maxed" if st_ == "max" else
+                                          "Needs earlier upgrades first" if st_ == "locked" else
+                                          "Need %s" % money_fmt(sim.hw_cost(k)))
+                                break
+                        else:
+                            if not panel.collidepoint(mouse):
+                                overlay = None
+                    continue
                 if overlay == "market":
                     if ev.button == 1:
                         if mk_all.collidepoint(mouse):
                             pay = sim.sell_all()
                             toast("Sold all coins for %s" % money_fmt(pay) if pay > 0 else "No coins to sell")
                         else:
+                            for c in COIN_ORDER:
+                                if sim.coin_ok(c) and COINS[c]["vol"]:
+                                    if mk_minus[c].collidepoint(mouse):
+                                        sim.rules[c] = max(80, sim.rules.get(c, 130) - 5)
+                                    elif mk_plus[c].collidepoint(mouse):
+                                        sim.rules[c] = min(400, sim.rules.get(c, 130) + 5)
                             for c, br in mk_sell.items():
                                 if br.collidepoint(mouse) and sim.coin_ok(c):
                                     pay = sim.sell_all(c)
@@ -1831,6 +1980,8 @@ def main():
                         open_overlay("lab")
                     if tab == "crypto" and lab_btn.collidepoint(mouse):
                         open_overlay("market")
+                    if tab == "hw" and lab_btn.collidepoint(mouse):
+                        open_overlay("hw")
                     continue
                 w = to_world(mouse)
                 if ev.button == 3:
@@ -2018,7 +2169,8 @@ def main():
         screen.blit(rp_txt, (SIDE - 12 - rp_txt.get_width(), 48))
         for tn, tr in tab_rects.items():
             pygame.draw.rect(screen, (70, 80, 110) if tn == tab else (45, 50, 68), tr, border_radius=6)
-            screen.blit(small.render(TAB_LABELS[tn], True, (235, 235, 245)), (tr.x + 4, tr.y + 7))
+            _tl = small.render(TAB_LABELS[tn], True, (235, 235, 245))
+            screen.blit(_tl, (tr.centerx - _tl.get_width() // 2, tr.y + 6))
         hover = None
         for t in TAB_LISTS[tab]:
             r = btn[t]
@@ -2059,8 +2211,31 @@ def main():
             if hot:
                 pygame.draw.rect(screen, (255, 200, 80), rr, 2, border_radius=6)
             screen.blit(small.render(label, True, (235, 235, 245)), (rr.x + 7, rr.y + 6))
+        if tab == "hw":
+            bx = pygame.Rect(10, 190, SIDE - 20, 198)
+            pygame.draw.rect(screen, (36, 40, 54), bx, border_radius=6)
+            screen.blit(mid.render("Your hardware", True, (235, 235, 245)), (bx.x + 8, bx.y + 6))
+            for i, (lbl, val) in enumerate((
+                    ("CPU makes", "%d cycles/chip" % sim.cycles_per_chip),
+                    ("Boost", "x%.2f for %ds" % (sim.boost_mult, sim.boost_secs)),
+                    ("Boost cap", "%d s" % sim.boost_cap),
+                    ("GPU makes", "%d hash/chip" % sim.hashes_per_chip),
+                    ("Hash cost", "-%d%%" % round(4 * sim.hw_lvl("gpu_eff"))),
+                    ("Coin value", "+%d%%" % round(4 * sim.hw_lvl("miner_yield"))),
+                    ("CPU speed", "+%d%%" % (20 * sim.hw_lvl("cpu_clock"))),
+                    ("GPU speed", "+%d%%" % (20 * sim.hw_lvl("gpu_clock"))))):
+                screen.blit(small.render(lbl, True, (150, 155, 175)), (bx.x + 8, bx.y + 30 + i * 20))
+                vs = small.render(val, True, (235, 235, 245))
+                screen.blit(vs, (bx.right - 8 - vs.get_width(), bx.y + 30 + i * 20))
+            if "cpu" in sim.research:
+                pygame.draw.rect(screen, (80, 70, 120), lab_btn, border_radius=6)
+                screen.blit(mid.render("Overclock Tree (H)", True, (235, 235, 245)), (lab_btn.x + 8, lab_btn.y + 8))
+            else:
+                pygame.draw.rect(screen, (40, 44, 58), lab_btn, border_radius=6)
+                screen.blit(small.render("Tree: research Processors", True, (130, 130, 145)),
+                            (lab_btn.x + 6, lab_btn.y + 8))
         if tab == "crypto":
-            bx = pygame.Rect(10, 232, SIDE - 20, 148)
+            bx = pygame.Rect(10, 214, SIDE - 20, 148)
             pygame.draw.rect(screen, (36, 40, 54), bx, border_radius=6)
             screen.blit(mid.render("Coin prices", True, (235, 235, 245)), (bx.x + 8, bx.y + 6))
             for i, c in enumerate(COIN_ORDER):
@@ -2082,7 +2257,7 @@ def main():
                 screen.blit(small.render("Market: research Crypto Mining", True, (130, 130, 145)),
                             (lab_btn.x + 6, lab_btn.y + 8))
         if tab == "phone":
-            bx = pygame.Rect(10, 262, SIDE - 20, 118)
+            bx = pygame.Rect(10, 276, SIDE - 20, 118)
             pygame.draw.rect(screen, (36, 40, 54), bx, border_radius=6)
             screen.blit(mid.render("Phone market", True, (235, 235, 245)), (bx.x + 8, bx.y + 6))
             screen.blit(small.render("Demand %d%%" % round(sim.demand * 100), True, (170, 175, 195)),
@@ -2258,6 +2433,45 @@ def main():
                 screen.blit(mid.render({"files": "Files", "nodes": "Nodes (N)"}[tn], True, (235, 235, 245)),
                             (tr.x + 12, tr.y + 8))
 
+        if overlay == "hw":
+            veil(pygame.Rect(SIDE, 0, W - SIDE, H))
+            box(panel)
+            screen.blit(big.render("Overclock Tree", True, (235, 235, 245)), (panel.x + 20, panel.y + 14))
+            screen.blit(font.render("%s  -  upgrades apply to every CPU, GPU and Miner  -  click to buy  -  H / Esc close"
+                                    % money_fmt(sim.money), True, (130, 200, 255)), (panel.x + 20, panel.y + 52))
+            for ci, cname in enumerate(HW_COLS):
+                screen.blit(font.render(cname, True, (200, 205, 225)), (panel.x + 30 + ci * hw_col_w + 4, panel.y + 80))
+            for k, rr in hw_rects.items():
+                for q, _m in HW[k]["req"]:
+                    qr = hw_rects[q]
+                    if qr.x == rr.x:
+                        pygame.draw.line(screen, (90, 100, 130), qr.midbottom, rr.midtop, 3)
+                    else:
+                        pa, pb = (qr.midright, rr.midleft) if rr.x > qr.x else (qr.midleft, rr.midright)
+                        mx = (pa[0] + pb[0]) / 2
+                        pygame.draw.lines(screen, (90, 100, 130), False, [pa, (mx, pa[1]), (mx, pb[1]), pb], 3)
+            for k, rr in hw_rects.items():
+                d, lv, st_ = HW[k], sim.hw_lvl(k), sim.hw_state(k)
+                col = {"max": (90, 230, 255), "ready": (255, 200, 80), "poor": (110, 120, 150),
+                       "locked": (60, 64, 80)}[st_]
+                if lv > 0 and st_ != "max":
+                    col = (90, 200, 140) if st_ == "ready" or st_ == "poor" else col
+                pygame.draw.rect(screen, (44, 48, 64), rr, border_radius=8)
+                pygame.draw.rect(screen, col, rr, 3, border_radius=8)
+                dim = (235, 235, 245) if st_ != "locked" else (120, 120, 135)
+                screen.blit(font.render(d["name"], True, dim), (rr.x + 10, rr.y + 7))
+                lvt = small.render("Lv %d/%d" % (lv, d["max"]), True, col if lv else (150, 155, 175))
+                screen.blit(lvt, (rr.right - 10 - lvt.get_width(), rr.y + 11))
+                screen.blit(small.render(d["desc"], True, (170, 175, 195)), (rr.x + 10, rr.y + 29))
+                if st_ == "max":
+                    last = "MAX  " + d["fx"](lv)
+                elif st_ == "locked":
+                    last = "Needs " + ", ".join("%s %d" % (HW[q]["name"], m) for q, m in d["req"][:1]) + \
+                           ("..." if len(d["req"]) > 1 else "")
+                else:
+                    last = "%s   next: %s" % (money_fmt(sim.hw_cost(k)), d["fx"](lv + 1))
+                screen.blit(small.render(last, True, col if st_ != "locked" else (120, 120, 135)),
+                            (rr.x + 10, rr.y + 51))
         if overlay == "market":
             veil(pygame.Rect(SIDE, 0, W - SIDE, H))
             box(panel)
@@ -2296,14 +2510,24 @@ def main():
                     screen.blit(small.render("%+d%% vs normal" % round((ratio - 1) * 100), True, rc),
                                 (ch.right + 12, r.y + 30))
                     cnt_h = sim.held(c)
-                    screen.blit(small.render("Held %d  ($%d)" % (cnt_h, cnt_h * m["price"]), True, (200, 205, 220)),
-                                (ch.right + 12, r.y + 48))
+                    screen.blit(small.render("Held %d  ($%d)" % (cnt_h, cnt_h * m["price"] * sim.coin_mult), True,
+                                             (200, 205, 220)), (ch.right + 12, r.y + 48))
+                    mn, pl = mk_minus[c], mk_plus[c]
+                    if cd["vol"]:
+                        for bb, sym in ((mn, "-"), (pl, "+")):
+                            pygame.draw.rect(screen, (62, 68, 96), bb, border_radius=5)
+                            screen.blit(mid.render(sym, True, (235, 235, 245)), (bb.x + 8, bb.y + 4))
+                        rt = small.render("Auto %d%%" % sim.rules.get(c, 130), True, (200, 205, 220))
+                        screen.blit(rt, ((mn.right + pl.x) // 2 - rt.get_width() // 2, mn.y + 5))
+                    else:
+                        rt = small.render("Auto: any price", True, (150, 155, 175))
+                        screen.blit(rt, (mn.x + 6, mn.y + 5))
                     sb = mk_sell[c]
                     pygame.draw.rect(screen, (70, 130, 90) if cnt_h > 0 else (54, 57, 70), sb, border_radius=6)
                     screen.blit(mid.render("Sell all", True, (235, 235, 245) if cnt_h > 0 else (140, 142, 155)),
                                 (sb.x + 28, sb.y + 9))
-            screen.blit(small.render("Line = price history. Thin line = normal price. Sell when a coin is above normal.",
-                                     True, (160, 165, 185)), (panel.x + 20, panel.bottom - 28))
+            screen.blit(small.render("Thin line = normal price. Auto Sellers sell a coin once its price reaches the % you set "
+                                     "(- / +).", True, (160, 165, 185)), (panel.x + 20, panel.bottom - 28))
         if overlay == "rebirth":
             veil(pygame.Rect(SIDE, 0, W - SIDE, H))
             box(panel)
@@ -2432,9 +2656,9 @@ def main():
                                       "Drag empty space or WASD: pan", "U: upgrade   T: change node mode",
                                       "R: research   I: stats   B: rebirth", "L: Phone Lab   O: settings",
                                       "M: menu   F11: fullscreen", "Esc: cancel placing, close, deselect",
-                                      "F: flip node direction   N: all nodes", "Mouse wheel: zoom   0: reset zoom", "C: crypto market"]):
+                                      "F: flip node direction   N: all nodes", "Mouse wheel: zoom   0: reset zoom", "C: crypto market   H: overclock tree"]):
                 screen.blit(small.render(line, True, (160, 165, 185)), (m_panel.x + 30, m_panel.y + 246 + i * 19))
-            screen.blit(small.render("NodeLab v0.8.2", True, (120, 125, 145)), (m_panel.x + 30, m_panel.bottom - 24))
+            screen.blit(small.render("NodeLab v0.8.3", True, (120, 125, 145)), (m_panel.x + 30, m_panel.bottom - 24))
 
         if ctx is not None:
             rects = ctx_rects()
