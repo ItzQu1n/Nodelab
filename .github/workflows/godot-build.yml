@@ -1,0 +1,188 @@
+name: Build NodeLab (Godot)
+
+# Builds the Godot version of NodeLab (the "Godot" folder) for Linux, Windows and macOS.
+# It does NOT run on every push (builds are heavy). Run it by hand: Actions tab -> "Build NodeLab (Godot)" -> Run workflow,
+# or push a tag like godot-v0.9.0 to also make a pre-release with the downloads attached.
+# The Python build.yml is untouched.
+'on':
+  push:
+    tags: ["godot-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GODOT_VERSION: "4.7.2"
+  PROJECT_DIR: Godot
+
+jobs:
+  export:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Godot and export templates
+        run: |
+          mkdir -p "$HOME/godot-dl" && cd "$HOME/godot-dl"
+          BASE="https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable"
+          curl -fsSL -o godot.zip "$BASE/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q godot.zip
+          mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" "$HOME/godot-bin"
+          chmod +x "$HOME/godot-bin"
+          curl -fsSL -o templates.tpz "$BASE/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q templates.tpz -d tpl
+          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          mv tpl/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable/"
+
+      - name: Import project
+        run: |
+          "$HOME/godot-bin" --headless --path "$PROJECT_DIR" --import || true
+
+      - name: Run the game-rules tests (the build stops if they fail)
+        run: |
+          "$HOME/godot-bin" --headless --path "$PROJECT_DIR" --script tests/run_tests.gd 2>&1 | tee tests.log
+          grep -q " 0 failed" tests.log
+
+      - name: Export Linux, Windows and macOS
+        run: |
+          mkdir -p "$PROJECT_DIR/build"
+          "$HOME/godot-bin" --headless --path "$PROJECT_DIR" --export-release "Linux" build/NodeLab.x86_64
+          "$HOME/godot-bin" --headless --path "$PROJECT_DIR" --export-release "Windows Desktop" build/NodeLab.exe
+          "$HOME/godot-bin" --headless --path "$PROJECT_DIR" --export-release "macOS" build/NodeLab-mac.zip
+          ls -l "$PROJECT_DIR/build"
+          test -s "$PROJECT_DIR/build/NodeLab.x86_64"
+          test -s "$PROJECT_DIR/build/NodeLab.exe"
+          test -s "$PROJECT_DIR/build/NodeLab-mac.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: godot-exports
+          path: |
+            Godot/build/NodeLab.x86_64
+            Godot/build/NodeLab.exe
+            Godot/build/NodeLab-mac.zip
+
+  linux:
+    needs: export
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: godot-exports
+          path: exports
+      - name: Package AppImage
+        run: |
+          mkdir -p AppDir/usr/bin
+          cp exports/NodeLab.x86_64 AppDir/usr/bin/nodelab
+          chmod +x AppDir/usr/bin/nodelab
+          cp "$PROJECT_DIR/icon.png" AppDir/nodelab.png
+          cp "$PROJECT_DIR/icon.png" AppDir/.DirIcon
+          printf '[Desktop Entry]\nType=Application\nName=NodeLab\nComment=Node-network idle game\nExec=nodelab\nIcon=nodelab\nCategories=Game;\nTerminal=false\n' > AppDir/nodelab.desktop
+          printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/nodelab" "$@"\n' > AppDir/AppRun
+          chmod +x AppDir/AppRun
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir NodeLab-Godot-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NodeLab-Godot-linux
+          path: NodeLab-Godot-x86_64.AppImage
+
+  windows:
+    needs: export
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: godot-exports
+          path: exports
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Build installer
+        shell: bash
+        run: |
+          VER=$(grep -m1 'config/version' "$PROJECT_DIR/project.godot" | sed 's/.*="\(.*\)"/\1/')
+          echo "Building installer for version $VER"
+          cp exports/NodeLab.exe NodeLab.exe
+          cp "$PROJECT_DIR/packaging/NodeLab.ico" NodeLab.ico
+          cat > installer.iss <<'EOF'
+          [Setup]
+          AppName=NodeLab
+          AppVersion={#AppVersion}
+          AppPublisher=NodeLab
+          DefaultDirName={autopf}\NodeLab
+          DefaultGroupName=NodeLab
+          OutputDir=output
+          OutputBaseFilename=NodeLab-Godot-Setup
+          Compression=lzma2
+          SolidCompression=yes
+          ArchitecturesInstallIn64BitMode=x64compatible
+          PrivilegesRequired=lowest
+          PrivilegesRequiredOverridesAllowed=dialog
+          SetupIconFile=NodeLab.ico
+          UninstallDisplayIcon={app}\NodeLab.ico
+          WizardStyle=modern
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"
+
+          [Files]
+          Source: "NodeLab.exe"; DestDir: "{app}"; Flags: ignoreversion
+          Source: "NodeLab.ico"; DestDir: "{app}"; Flags: ignoreversion
+
+          [Icons]
+          Name: "{group}\NodeLab"; Filename: "{app}\NodeLab.exe"; IconFilename: "{app}\NodeLab.ico"
+          Name: "{autodesktop}\NodeLab"; Filename: "{app}\NodeLab.exe"; IconFilename: "{app}\NodeLab.ico"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\NodeLab.exe"; Description: "Launch NodeLab"; Flags: nowait postinstall skipifsilent
+          EOF
+          MSYS_NO_PATHCONV=1 "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DAppVersion=$VER" installer.iss
+          mkdir winout
+          cp NodeLab.exe winout/NodeLab-Godot.exe
+          cp output/NodeLab-Godot-Setup.exe winout/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NodeLab-Godot-windows
+          path: winout
+
+  macos:
+    needs: export
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: godot-exports
+          path: exports
+      - name: Make DMG
+        run: |
+          mkdir dmg
+          unzip -q exports/NodeLab-mac.zip -d dmg
+          chmod +x dmg/NodeLab.app/Contents/MacOS/NodeLab
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname NodeLab -srcfolder dmg -ov -format UDZO NodeLab-Godot-mac.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NodeLab-Godot-mac
+          path: NodeLab-Godot-mac.dmg
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/godot-v')
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: NodeLab-Godot-*
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          files: |
+            NodeLab-Godot-x86_64.AppImage
+            NodeLab-Godot.exe
+            NodeLab-Godot-Setup.exe
+            NodeLab-Godot-mac.dmg
